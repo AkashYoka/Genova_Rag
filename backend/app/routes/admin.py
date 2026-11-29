@@ -17,27 +17,18 @@ from app.config import get_settings
 from app.database import get_db
 from app.metrics import get_query_metrics
 from app.models import (
-    ApiKey,
     ChatMessage,
     Document,
-    DriveConnection,
     User,
-    Workspace,
-    WorkspaceMember,
     ResponseFeedback,
 )
 from app.schemas import (
     AdminFeedbackItem,
     AdminFeedbackResponse,
     AdminFeedbackSummary,
-    AdminApiKeySummaryResponse,
     AdminDocumentItem,
     AdminDocumentsResponse,
-    AdminDriveConnectionItem,
-    AdminDriveConnectionsResponse,
     AdminStatsResponse,
-    AdminWorkspaceItem,
-    AdminWorkspacesResponse,
     DiskUsageResponse,
     UsageDailyResponse,
     UsageEventsResponse,
@@ -380,127 +371,6 @@ def admin_list_documents(
         status_counts={str(k): int(v) for k, v in status_counts.items()},
         items=items,
     )
-
-
-@router.get(
-    "/drive/connections",
-    response_model=AdminDriveConnectionsResponse,
-    summary="List Drive connections across users (no credentials)",
-)
-def admin_list_drive_connections(
-    db: Session = Depends(get_db),
-    _admin: User = Depends(get_current_admin),
-):
-    rows = (
-        db.query(DriveConnection, User)
-        .outerjoin(User, DriveConnection.user_id == User.id)
-        .order_by(DriveConnection.updated_at.desc())
-        .limit(500)
-        .all()
-    )
-    items = [
-        AdminDriveConnectionItem(
-            id=str(conn.id),
-            user_id=str(conn.user_id),
-            username=user.username if user else None,
-            email=user.email if user else None,
-            folder_id=conn.folder_id,
-            folder_name=conn.folder_name,
-            access_mode=conn.access_mode,
-            enabled=bool(conn.enabled),
-            sync_status=conn.sync_status,
-            last_error=(conn.last_error[:300] if conn.last_error else None),
-            last_synced_at=conn.last_synced_at,
-            updated_at=conn.updated_at,
-        )
-        for conn, user in rows
-    ]
-    return AdminDriveConnectionsResponse(total=len(items), items=items)
-
-
-@router.get(
-    "/workspaces",
-    response_model=AdminWorkspacesResponse,
-    summary="List all workspaces with member counts",
-)
-def admin_list_workspaces(
-    db: Session = Depends(get_db),
-    _admin: User = Depends(get_current_admin),
-):
-    member_counts = dict(
-        db.query(WorkspaceMember.workspace_id, func.count(WorkspaceMember.id))
-        .group_by(WorkspaceMember.workspace_id)
-        .all()
-    )
-    rows = (
-        db.query(Workspace, User)
-        .outerjoin(User, Workspace.created_by == User.id)
-        .order_by(Workspace.created_at.desc())
-        .all()
-    )
-    items = [
-        AdminWorkspaceItem(
-            id=str(ws.id),
-            name=ws.name,
-            created_by=str(ws.created_by),
-            creator_username=creator.username if creator else None,
-            member_count=int(member_counts.get(ws.id, 0)),
-            created_at=ws.created_at,
-        )
-        for ws, creator in rows
-    ]
-    return AdminWorkspacesResponse(total=len(items), items=items)
-
-
-@router.get(
-    "/api-keys/summary",
-    response_model=AdminApiKeySummaryResponse,
-    summary="API key activity summary (no secrets)",
-)
-def admin_api_keys_summary(
-    db: Session = Depends(get_db),
-    _admin: User = Depends(get_current_admin),
-):
-    total = db.query(func.count(ApiKey.id)).scalar() or 0
-    active = (
-        db.query(func.count(ApiKey.id)).filter(ApiKey.is_active.is_(True)).scalar()
-        or 0
-    )
-    user_ids = [row[0] for row in db.query(ApiKey.user_id).distinct().all()]
-    by_user = []
-    for user_id in user_ids:
-        user = db.query(User).filter(User.id == user_id).first()
-        total_keys = (
-            db.query(func.count(ApiKey.id)).filter(ApiKey.user_id == user_id).scalar()
-            or 0
-        )
-        active_keys = (
-            db.query(func.count(ApiKey.id))
-            .filter(ApiKey.user_id == user_id, ApiKey.is_active.is_(True))
-            .scalar()
-            or 0
-        )
-        last_used = (
-            db.query(func.max(ApiKey.last_used_at))
-            .filter(ApiKey.user_id == user_id)
-            .scalar()
-        )
-        by_user.append(
-            {
-                "user_id": str(user_id),
-                "username": user.username if user else None,
-                "email": user.email if user else None,
-                "total_keys": int(total_keys),
-                "active_keys": int(active_keys),
-                "last_used_at": last_used,
-            }
-        )
-    by_user.sort(key=lambda row: row["total_keys"], reverse=True)
-    return {
-        "total_keys": int(total),
-        "active_keys": int(active),
-        "by_user": by_user,
-    }
 
 
 def _parse_feedback_bound(value: Optional[str], *, end_of_day: bool) -> Optional[datetime]:

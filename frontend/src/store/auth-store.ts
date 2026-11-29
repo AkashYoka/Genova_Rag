@@ -11,6 +11,7 @@ export interface AuthUser {
   role?: string;
   is_verified?: boolean;
   created_at: string;
+  last_login?: string | null;
 }
 
 interface AuthStore {
@@ -26,6 +27,7 @@ interface AuthStore {
     password: string
   ) => Promise<{ message: string; email: string; verification_url?: string | null }>;
   logout: () => Promise<void>;
+  setUser: (user: AuthUser) => void;
   initializeAuth: () => Promise<void>;
   syncTokensRefreshed: (detail?: { accessToken?: string; user?: AuthUser | null }) => void;
   syncLoggedOut: () => void;
@@ -77,6 +79,11 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
   token: null,
   loading: true,
   initialized: false,
+
+  setUser(user) {
+    cacheUser(user);
+    set({ user });
+  },
 
   async login(email, password) {
     const data = await api.post<{ access_token: string; refresh_token: string; user: AuthUser }>(

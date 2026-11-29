@@ -55,9 +55,6 @@ def test_admin_endpoints_forbid_regular_user(client, auth_headers):
         "/api/v1/admin/usage/daily",
         "/api/v1/admin/usage/events",
         "/api/v1/admin/documents",
-        "/api/v1/admin/drive/connections",
-        "/api/v1/admin/workspaces",
-        "/api/v1/admin/api-keys/summary",
         "/api/v1/admin/export-db?format=json",
         "/api/v1/admin/ai-traces",
     ]
@@ -104,17 +101,6 @@ def test_admin_documents_and_usage_ok(client, db_session, user):
     emails = {row["email"] for row in users.json()}
     assert admin.email in emails
     assert user.email in emails
-
-    drive = client.get("/api/v1/admin/drive/connections", headers=headers)
-    assert drive.status_code == 200
-    assert "items" in drive.json()
-
-    workspaces = client.get("/api/v1/admin/workspaces", headers=headers)
-    assert workspaces.status_code == 200
-
-    keys = client.get("/api/v1/admin/api-keys/summary", headers=headers)
-    assert keys.status_code == 200
-    assert "total_keys" in keys.json()
 
 
 def test_export_db_redacts_sensitive_columns(client, db_session):

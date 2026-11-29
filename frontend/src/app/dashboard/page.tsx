@@ -37,6 +37,7 @@ import { useNotesStore } from "@/store/notes-store";
 import type { DocInfo } from "@/types/document";
 import { normalizeDocInfo, type DocumentListApiResponse } from "@/types/document";
 import { useChatStore } from "@/store/chat-store";
+import { useSettingsStore } from "@/store/settings-store";
 import {
   chatTitleFromFilename,
   takePendingDocChat,
@@ -141,7 +142,23 @@ type DeskView = "workspace" | "documents";
 function viewFromSearchParams(
   params: URLSearchParams | { get: (key: string) => string | null },
 ): DeskView {
-  return params.get("view") === "documents" ? "documents" : "workspace";
+  const explicit = params.get("view");
+  if (explicit === "documents") return "documents";
+  if (explicit === "workspace") return "workspace";
+  // No view in the URL — use the device preference from Settings.
+  if (typeof window === "undefined") return "workspace";
+  try {
+    const raw = window.localStorage.getItem("genova-settings");
+    if (raw) {
+      const parsed = JSON.parse(raw) as {
+        state?: { defaultLanding?: DeskView };
+      };
+      if (parsed.state?.defaultLanding === "documents") return "documents";
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return "workspace";
 }
 
 function DashboardPageContent() {
@@ -165,6 +182,7 @@ function DashboardPageContent() {
   }, [searchParams]);
 
   const library = useDocumentLibrary();
+  const chatFontSize = useSettingsStore((state) => state.fontSize);
   const activeSessionTitle = useChatStore(
     (state) =>
       state.sessions.find((session) => session.id === state.activeSessionId)
@@ -433,7 +451,11 @@ function DashboardPageContent() {
             aria-hidden={view !== "workspace"}
             {...(view !== "workspace" ? { inert: true } : {})}
           >
-            <section className="genova-desk-chat" aria-label="Conversation">
+            <section
+              className="genova-desk-chat"
+              data-font-size={chatFontSize}
+              aria-label="Conversation"
+            >
               <header className="genova-desk-title">
                 <div className="genova-desk-title-heading">
                   <Button

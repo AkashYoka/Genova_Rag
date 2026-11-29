@@ -197,8 +197,6 @@ const SECTION_ALIASES: Record<string, AdminSectionId> = {
   traces: "traces",
   prompts: "styles",
   styles: "styles",
-  integrations: "connections",
-  connections: "connections",
   database: "export",
   export: "export",
   health: "status",
@@ -321,18 +319,6 @@ function AdminConsole() {
   const [overviewDocs, setOverviewDocs] = useState<AdminDocumentsResponse | null>(null);
   const [traceSummary, setTraceSummary] = useState<TracesSummary | null>(null);
   const [feedbackSummary, setFeedbackSummary] = useState<FeedbackSummary | null>(null);
-  const [drive, setDrive] = useState<{ total: number; items: Array<Record<string, unknown>> } | null>(
-    null,
-  );
-  const [workspaces, setWorkspaces] = useState<{
-    total: number;
-    items: Array<Record<string, unknown>>;
-  } | null>(null);
-  const [apiKeys, setApiKeys] = useState<{
-    total_keys: number;
-    active_keys: number;
-    by_user: Array<Record<string, unknown>>;
-  } | null>(null);
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -401,25 +387,6 @@ function AdminConsole() {
     setUsers(await api.get<AdminUser[]>("/api/v1/admin/users"));
   }, []);
 
-  const loadConnections = useCallback(async () => {
-    const [driveData, wsData, keysData] = await Promise.all([
-      api.get<{ total: number; items: Array<Record<string, unknown>> }>(
-        "/api/v1/admin/drive/connections",
-      ),
-      api.get<{ total: number; items: Array<Record<string, unknown>> }>(
-        "/api/v1/admin/workspaces",
-      ),
-      api.get<{
-        total_keys: number;
-        active_keys: number;
-        by_user: Array<Record<string, unknown>>;
-      }>("/api/v1/admin/api-keys/summary"),
-    ]);
-    setDrive(driveData);
-    setWorkspaces(wsData);
-    setApiKeys(keysData);
-  }, []);
-
   const loadHealth = useCallback(async () => {
     setHealth(await api.get<HealthStatus>("/api/v1/health/status"));
   }, []);
@@ -434,7 +401,6 @@ function AdminConsole() {
       else if (section === "users") await loadUsers();
       else if (section === "usage") await loadUsage(usageEventPage);
       else if (section === "documents") await loadDocs(docStatus);
-      else if (section === "connections") await loadConnections();
       else if (section === "status") await loadHealth();
       if (nonce === refreshNonce.current) setLastUpdated(new Date());
     } catch (err) {
@@ -451,7 +417,6 @@ function AdminConsole() {
     loadUsage,
     loadDocs,
     loadUsers,
-    loadConnections,
     loadHealth,
   ]);
 
@@ -729,15 +694,6 @@ function AdminConsole() {
         {section === "traces" ? <AiTracesPanel /> : null}
 
         {section === "styles" ? <PromptManagementPanel /> : null}
-
-        {section === "connections" ? (
-          <ConnectionsSection
-            drive={drive}
-            workspaces={workspaces}
-            apiKeys={apiKeys}
-            loading={loading}
-          />
-        ) : null}
 
         {section === "export" ? (
           <ExportSection
@@ -2087,210 +2043,6 @@ function DocumentsSection({
             and makes those passages searchable. Failed files stay stored — nothing is deleted.
           </Callout>
         </div>
-      </div>
-    </>
-  );
-}
-
-/* ----------------------------------------------------------- connections */
-
-function ConnectionsSection({
-  drive,
-  workspaces,
-  apiKeys,
-  loading,
-}: {
-  drive: { total: number; items: Array<Record<string, unknown>> } | null;
-  workspaces: { total: number; items: Array<Record<string, unknown>> } | null;
-  apiKeys: {
-    total_keys: number;
-    active_keys: number;
-    by_user: Array<Record<string, unknown>>;
-  } | null;
-  loading: boolean;
-}) {
-  return (
-    <>
-      <PageHeader
-        title="Connections"
-        description="Linked Google Drive folders, shared workspaces, and API keys issued to accounts."
-      />
-
-      <StatGrid>
-        <Stat
-          label="Drive folders"
-          icon={<HardDrive />}
-          value={String(drive?.total ?? 0)}
-          caption="Folders linked for sync"
-        />
-        <Stat
-          label="Workspaces"
-          icon={<UsersIcon />}
-          value={String(workspaces?.total ?? 0)}
-          caption="Shared spaces for documents"
-        />
-        <Stat
-          label="Active API keys"
-          icon={<KeyRound />}
-          value={apiKeys ? `${apiKeys.active_keys}/${apiKeys.total_keys}` : "—"}
-          caption="Active out of all issued"
-        />
-        <Stat
-          label="Key holders"
-          icon={<UsersIcon />}
-          value={String(apiKeys?.by_user?.length ?? 0)}
-          caption="People with at least one key"
-        />
-      </StatGrid>
-
-      <div style={{ marginTop: 16 }} className="adm-stack">
-        <Card
-          title="Google Drive"
-          description="Folders Genova watches for new files. Credentials are never shown here."
-        >
-          {loading && !drive ? (
-            <TableSkeleton rows={3} />
-          ) : drive?.items?.length ? (
-            <TableWrap height="auto">
-              <table className="adm-table">
-                <thead>
-                  <tr>
-                    <th>Folder</th>
-                    <th className="adm-col-md">Linked by</th>
-                    <th className="adm-col-sm">Access</th>
-                    <th>Last sync</th>
-                    <th>Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {drive.items.map((row) => (
-                    <tr key={String(row.id)}>
-                      <td>
-                        <div className="adm-cell-title">
-                          <span className="adm-cell-icon">
-                            <HardDrive />
-                          </span>
-                          <span className="adm-cell-stack">
-                            <span className="adm-cell-main">
-                              {row.folder_name && String(row.folder_name) !== String(row.folder_id)
-                                ? String(row.folder_name)
-                                : "Drive folder"}
-                            </span>
-                            <span className="adm-cell-sub">{String(row.folder_id || "")}</span>
-                          </span>
-                        </div>
-                      </td>
-                      <td className="adm-col-md">{String(row.username || row.email || "—")}</td>
-                      <td className="adm-col-sm">
-                        {String(row.access_mode || "—") === "public" ? "Public link" : "Private"}
-                      </td>
-                      <td className="adm-muted" style={{ fontSize: 12.5 }}>
-                        {relativeDay(row.last_synced_at as string | undefined)}
-                      </td>
-                      <td>
-                        <Badge tone={toneForStatus(String(row.sync_status || ""))}>
-                          {String(row.sync_status || "unknown") === "ok"
-                            ? "Connected"
-                            : String(row.sync_status || "Unknown")}
-                        </Badge>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </TableWrap>
-          ) : (
-            <EmptyState
-              icon={<HardDrive />}
-              title="No Drive folders linked"
-              text="People can link a Google Drive folder from their workspace settings."
-            />
-          )}
-        </Card>
-
-        <div className="adm-grid-2">
-          <Card title="Workspaces" description="Shared spaces that group documents and members.">
-            {workspaces?.items?.length ? (
-              <TableWrap height="auto">
-                <table className="adm-table" style={{ minWidth: 360 }}>
-                  <thead>
-                    <tr>
-                      <th>Workspace</th>
-                      <th>Creator</th>
-                      <th data-align="right">Members</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {workspaces.items.map((ws) => (
-                      <tr key={String(ws.id)}>
-                        <td style={{ fontWeight: 500 }}>{String(ws.name)}</td>
-                        <td className="adm-muted">
-                          {String(ws.creator_username || ws.created_by || "—")}
-                        </td>
-                        <td data-align="right" className="adm-num">
-                          {String(ws.member_count ?? 0)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </TableWrap>
-            ) : (
-              <EmptyState
-                icon={<UsersIcon />}
-                title="No shared workspaces"
-                text="Workspaces appear when someone creates one in the app."
-              />
-            )}
-          </Card>
-
-          <Card title="API keys" description="Issued to people for programmatic access.">
-            {apiKeys?.by_user?.length ? (
-              <TableWrap height="auto">
-                <table className="adm-table" style={{ minWidth: 360 }}>
-                  <thead>
-                    <tr>
-                      <th>Person</th>
-                      <th data-align="right">Active</th>
-                      <th data-align="right">Total</th>
-                      <th className="adm-col-md">Last used</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {apiKeys.by_user.map((row) => (
-                      <tr key={String(row.user_id)}>
-                        <td>
-                          <div className="adm-cell-stack">
-                            <span className="adm-cell-main" style={{ fontWeight: 450 }}>
-                              {String(row.username || row.email || "—")}
-                            </span>
-                            <span className="adm-cell-sub">{String(row.email || "")}</span>
-                          </div>
-                        </td>
-                        <td data-align="right" className="adm-num">
-                          {String(row.active_keys ?? 0)}
-                        </td>
-                        <td data-align="right" className="adm-num">
-                          {String(row.total_keys ?? 0)}
-                        </td>
-                        <td className="adm-col-md adm-muted" style={{ fontSize: 12.5 }}>
-                          {row.last_used_at ? relativeDay(String(row.last_used_at)) : "Never"}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </TableWrap>
-            ) : (
-              <EmptyState icon={<KeyRound />} title="No API keys issued" />
-            )}
-          </Card>
-        </div>
-
-        <Callout icon={<KeyRound />}>
-          <strong>Secrets stay private.</strong> Key values and tokens are never rendered in this
-          console — only counts and ownership are shown.
-        </Callout>
       </div>
     </>
   );

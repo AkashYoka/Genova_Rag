@@ -347,6 +347,7 @@ class UserResponse(BaseModel):
     display_name: Optional[str] = None
     avatar_url: Optional[str] = None
     created_at: datetime
+    last_login: Optional[datetime] = None
 
     class Config:
         from_attributes = True
@@ -835,55 +836,6 @@ class AdminDocumentsResponse(BaseModel):
     total: int
     status_counts: dict = {}
     items: List[AdminDocumentItem] = []
-
-
-class AdminDriveConnectionItem(BaseModel):
-    id: str
-    user_id: str
-    username: Optional[str] = None
-    email: Optional[str] = None
-    folder_id: str
-    folder_name: Optional[str] = None
-    access_mode: Optional[str] = None
-    enabled: bool = True
-    sync_status: str
-    last_error: Optional[str] = None
-    last_synced_at: Optional[datetime] = None
-    updated_at: Optional[datetime] = None
-
-
-class AdminDriveConnectionsResponse(BaseModel):
-    total: int
-    items: List[AdminDriveConnectionItem] = []
-
-
-class AdminWorkspaceItem(BaseModel):
-    id: str
-    name: str
-    created_by: str
-    creator_username: Optional[str] = None
-    member_count: int = 0
-    created_at: Optional[datetime] = None
-
-
-class AdminWorkspacesResponse(BaseModel):
-    total: int
-    items: List[AdminWorkspaceItem] = []
-
-
-class AdminApiKeyUserSummary(BaseModel):
-    user_id: str
-    username: Optional[str] = None
-    email: Optional[str] = None
-    total_keys: int = 0
-    active_keys: int = 0
-    last_used_at: Optional[datetime] = None
-
-
-class AdminApiKeySummaryResponse(BaseModel):
-    total_keys: int = 0
-    active_keys: int = 0
-    by_user: List[AdminApiKeyUserSummary] = []
 
 
 class AdminFeedbackItem(BaseModel):

@@ -10,7 +10,6 @@ import {
   MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
-  Plug,
   RefreshCw,
   Route,
   Search,
@@ -32,7 +31,6 @@ export type AdminSectionId =
   | "feedback"
   | "traces"
   | "styles"
-  | "connections"
   | "export"
   | "status";
 
@@ -111,15 +109,6 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     description:
       "Control the wording Genova uses for each document specialty. People never pick a specialty — Genova detects it.",
     keywords: "prompts domains templates instructions medical legal payment",
-  },
-  {
-    id: "connections",
-    label: "Connections",
-    group: "Platform",
-    icon: <Plug />,
-    title: "Connections",
-    description: "Linked Google Drive folders, shared workspaces, and API keys issued to accounts.",
-    keywords: "integrations drive sync workspaces api keys oauth",
   },
   {
     id: "export",

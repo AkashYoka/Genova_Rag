@@ -35,7 +35,7 @@ import {
 
 import { KeyboardShortcutsModal } from "./KeyboardShortcutsModal";
 import Logo from "./Logo";
-import GoogleDriveSettings from "@/components/settings/GoogleDriveSettings";
+
 
 interface HeaderProps {
   sidebarOpen?: boolean;
@@ -192,7 +192,7 @@ export default function Header({
                 onClick={() => router.push("/settings")}
               >
                 <Settings className="mr-2 h-4 w-4" />
-                Settings & usage
+                Settings
               </DropdownMenuItem>
               {isAdminUser(user) ? (
                 <DropdownMenuItem
@@ -293,23 +293,16 @@ export default function Header({
             </div>
 
             <div className="border-t border-border pt-4">
-              <GoogleDriveSettings />
-            </div>
-
-            <div className="border-t border-border pt-4">
-              <p className="mb-2 text-sm font-medium">AI Usage</p>
-              <p className="mb-3 text-sm text-muted-foreground">
-                Review token consumption and estimated costs for your account.
-              </p>
               <Button
                 variant="outline"
-                size="sm"
+                className="w-full justify-start"
                 onClick={() => {
                   setSettingsOpen(false);
-                  router.push("/settings");
+                  router.push("/settings?section=integrations");
                 }}
               >
-                Open usage dashboard
+                <Settings className="h-4 w-4" />
+                Manage connected services
               </Button>
             </div>
           </div>

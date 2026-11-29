@@ -10,6 +10,12 @@ import {
   useRef,
 } from "react";
 import { ChevronLeft, ChevronRight, Inbox, Info, Lock, Search, X } from "lucide-react";
+
+import {
+  Tooltip as UiTooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import "./console.css";
 
 /* ------------------------------------------------------------------ utils */
@@ -293,12 +299,18 @@ export function SearchInput({
 export function Tooltip({ text }: { text: string }) {
   return (
     <span className="adm-tip">
-      <button type="button" className="adm-tip__trigger" aria-label={text}>
-        ?
-      </button>
-      <span className="adm-tip__bubble" role="tooltip">
-        {text}
-      </span>
+      <UiTooltip>
+        <TooltipTrigger type="button" className="adm-tip__trigger" aria-label={text}>
+          ?
+        </TooltipTrigger>
+        <TooltipContent
+          side="top"
+          sideOffset={8}
+          className="adm-tip__bubble adm-tip__bubble--portal"
+        >
+          {text}
+        </TooltipContent>
+      </UiTooltip>
     </span>
   );
 }

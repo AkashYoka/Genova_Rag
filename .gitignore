@@ -51,3 +51,5 @@ frontend/test-results/
 .taste-skill/
 # Local AWS feasibility test artifacts
 samples/
+.cursor/
+graftcode-spike/

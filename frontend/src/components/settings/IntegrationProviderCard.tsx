@@ -2,34 +2,37 @@
 
 import type { ReactNode } from "react";
 
-type IntegrationProviderCardProps = {
-  name: string;
-  description: string;
-  icon: ReactNode;
-  status?: ReactNode;
-  children: ReactNode;
-};
-
-/** Quiet settings card for a single document source. */
-export function IntegrationProviderCard({
+export function IntegrationCard({
   name,
   description,
   icon,
   status,
+  meta,
+  action,
   children,
-}: IntegrationProviderCardProps) {
+  footer,
+}: {
+  name: string;
+  description: string;
+  icon: ReactNode;
+  status?: ReactNode;
+  meta?: ReactNode;
+  action?: ReactNode;
+  children: ReactNode;
+  footer?: ReactNode;
+}) {
   return (
-    <section className="flex h-full flex-col rounded-[12px] border border-[var(--gd-border)] bg-[var(--gd-surface)]">
-      <header className="flex items-start gap-3 border-b border-[var(--gd-rule)] px-5 py-4">
+    <section className="flex h-full flex-col overflow-hidden rounded-xl border border-[var(--gd-border)] bg-[var(--gd-surface)]">
+      <header className="flex items-start gap-3 px-5 pt-5 pb-4">
         <div
-          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] bg-[var(--gd-raised)] text-[var(--gd-text)]"
+          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] border border-[var(--gd-border)] bg-[var(--gd-ground)]"
           aria-hidden
         >
           {icon}
         </div>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-            <h3 className="text-[15px] font-medium tracking-tight text-[var(--gd-text)]">
+            <h3 className="text-[15px] font-semibold tracking-tight text-[var(--gd-text)]">
               {name}
             </h3>
             {status}
@@ -37,59 +40,23 @@ export function IntegrationProviderCard({
           <p className="mt-1 text-[13px] leading-snug text-[var(--gd-muted)]">
             {description}
           </p>
+          {meta ? (
+            <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-[var(--gd-faint)]">
+              {meta}
+            </div>
+          ) : null}
         </div>
+        {action ? <div className="shrink-0">{action}</div> : null}
       </header>
-      <div className="flex flex-1 flex-col gap-5 px-5 py-5">{children}</div>
+
+      <div className="flex flex-1 flex-col gap-4 px-5 pb-5">{children}</div>
+
+      {footer ? (
+        <footer className="flex flex-wrap items-center gap-2 border-t border-[var(--gd-rule)] px-5 py-3">
+          {footer}
+        </footer>
+      ) : null}
     </section>
-  );
-}
-
-export function IntegrationMethod({
-  label,
-  hint,
-  children,
-}: {
-  label: string;
-  hint: string;
-  children: ReactNode;
-}) {
-  return (
-    <div className="space-y-2.5">
-      <div>
-        <p className="text-[13px] font-medium text-[var(--gd-text)]">{label}</p>
-        <p className="mt-0.5 text-[12px] leading-snug text-[var(--gd-muted)]">
-          {hint}
-        </p>
-      </div>
-      {children}
-    </div>
-  );
-}
-
-export function IntegrationStatusPill({
-  tone,
-  children,
-}: {
-  tone: "idle" | "ok" | "busy" | "warn" | "error";
-  children: ReactNode;
-}) {
-  const className =
-    tone === "ok"
-      ? "bg-[color-mix(in_oklab,var(--gd-positive)_14%,transparent)] text-[var(--gd-positive)]"
-      : tone === "busy"
-        ? "bg-[var(--gd-accent-soft)] text-[var(--gd-accent)]"
-        : tone === "warn"
-          ? "bg-[color-mix(in_oklab,var(--gd-warning)_14%,transparent)] text-[var(--gd-warning)]"
-          : tone === "error"
-            ? "bg-[color-mix(in_oklab,var(--gd-negative)_14%,transparent)] text-[var(--gd-negative)]"
-            : "bg-[var(--gd-raised)] text-[var(--gd-muted)]";
-
-  return (
-    <span
-      className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${className}`}
-    >
-      {children}
-    </span>
   );
 }
 

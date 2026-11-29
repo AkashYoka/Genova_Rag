@@ -1380,37 +1380,31 @@
 /* ---------------------------------------------------------------- tooltip */
 
 .adm-tip {
-  position: relative;
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
 }
 
-.adm-tip__bubble {
-  position: absolute;
-  bottom: calc(100% + 8px);
-  left: 50%;
-  transform: translateX(-50%);
+.adm-tip__bubble,
+.adm-tip__bubble.adm-tip__bubble--portal {
   width: max-content;
   max-width: 260px;
   padding: 7px 9px;
   border-radius: 7px;
-  background: var(--adm-text);
-  color: var(--adm-bg);
+  background: var(--adm-text) !important;
+  color: var(--adm-bg) !important;
   font-size: 11.5px;
   font-weight: 450;
   line-height: 1.4;
   text-align: left;
   white-space: normal;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 120ms ease;
-  z-index: 60;
   box-shadow: var(--adm-shadow-pop);
+  z-index: 80;
 }
 
-.adm-tip:hover .adm-tip__bubble,
-.adm-tip:focus-within .adm-tip__bubble {
-  opacity: 1;
+.adm-tip__bubble [class*="rotate-45"] {
+  background: var(--adm-text) !important;
+  fill: var(--adm-text) !important;
 }
 
 .adm-tip__trigger {
@@ -1912,7 +1906,7 @@
   padding: 12px 14px 10px;
   gap: 6px;
   height: 150px;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .adm-service-card__top {
@@ -1960,6 +1954,10 @@
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.3;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
 }
 
 .adm-service-card__desc {

@@ -591,14 +591,24 @@ def update_user_info(payload:UserUpdate,
         raise ValidationException("At least one of username or email must be provided")
 
     try:
-        if payload.username:
-            existing_user = db.execute(select(User).where(User.username == payload.username)).scalar_one_or_none()
+        if payload.username and payload.username != user.username:
+            existing_user = db.execute(
+                select(User).where(
+                    User.username == payload.username,
+                    User.id != user.id,
+                )
+            ).scalar_one_or_none()
 
             if existing_user:
                 raise ValidationException("Username already exists")
             user.username = payload.username
-        if payload.email:
-            existing_user = db.execute(select(User).where(User.email == payload.email)).scalar_one_or_none()
+        if payload.email and payload.email != user.email:
+            existing_user = db.execute(
+                select(User).where(
+                    User.email == payload.email,
+                    User.id != user.id,
+                )
+            ).scalar_one_or_none()
 
             if existing_user:
                 raise ValidationException("Email already exists")

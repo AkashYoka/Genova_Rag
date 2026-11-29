@@ -139,7 +139,8 @@
   background: var(--gd-surface);
   color: var(--gd-text);
   overflow: hidden;
-  font-size: 15px;
+  --gd-chat-font-size: 15px;
+  font-size: var(--gd-chat-font-size);
   line-height: 1.6;
   --text-xs: 0.75rem;
   --text-xs--line-height: 1.1rem;
@@ -149,6 +150,18 @@
   --text-base--line-height: 1.55rem;
   --text-lg: 1.0625rem;
   --text-lg--line-height: 1.6rem;
+}
+
+.genova-desk-chat[data-font-size="small"] {
+  --gd-chat-font-size: 13px;
+}
+
+.genova-desk-chat[data-font-size="medium"] {
+  --gd-chat-font-size: 15px;
+}
+
+.genova-desk-chat[data-font-size="large"] {
+  --gd-chat-font-size: 17px;
 }
 
 .genova-desk-chat .text-muted-foreground {
@@ -783,7 +796,7 @@
   color: var(--gd-text);
   border-radius: 18px;
   padding: 10px 14px;
-  font-size: 15px;
+  font-size: var(--gd-chat-font-size);
   line-height: 1.55;
   white-space: pre-wrap;
   word-break: break-word;
@@ -791,7 +804,7 @@
 
 .genova-desk-chat .gc-assistant-prose {
   color: var(--gd-text);
-  font-size: 15px;
+  font-size: var(--gd-chat-font-size);
   line-height: 1.65;
   max-width: 100%;
 }

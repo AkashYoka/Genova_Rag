@@ -213,6 +213,22 @@ def test_update_user_info_rejects_duplicate_email(client, auth_headers, other_us
     assert response.json()["error"]["message"] == "Email already exists"
 
 
+def test_update_user_info_keeps_current_username(client, auth_headers, user):
+    response = client.put(
+        "/api/v1/auth/update",
+        json={
+            "username": user.username,
+            "email": "profile-updated@example.com",
+        },
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["username"] == user.username
+    assert body["email"] == "profile-updated@example.com"
+
+
 def test_google_drive_connect_returns_auth_url(client, auth_headers, monkeypatch):
     from app.routes import auth as auth_routes
 
