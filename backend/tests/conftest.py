@@ -155,7 +155,11 @@ def client(db_session, monkeypatch):
     async def no_lifespan(_app):
         yield
 
+    # SessionLocal is shared with the request/test session so workers and
+    # scheduler see the same SQLite DB. Never close it mid-test — callers
+    # like schedule_next_for_user / persist_checkpoint always close().
     monkeypatch.setattr("app.database.SessionLocal", lambda: db_session)
+    monkeypatch.setattr(db_session, "close", lambda: None)
     app.dependency_overrides[get_db] = override_get_db
     app.router.lifespan_context = no_lifespan
 

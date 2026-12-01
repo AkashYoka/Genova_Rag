@@ -420,6 +420,22 @@ class ApiClient {
     return this.patch<T>(`/api/v1/documents/${documentId}`, { name });
   }
 
+  async pauseDocumentIngest<T = unknown>(documentId: string): Promise<T> {
+    return this.post<T>(`/api/v1/documents/${documentId}/pause`);
+  }
+
+  async resumeDocumentIngest<T = unknown>(documentId: string): Promise<T> {
+    return this.post<T>(`/api/v1/documents/${documentId}/resume`);
+  }
+
+  async cancelDocumentIngest<T = unknown>(documentId: string): Promise<T> {
+    return this.post<T>(`/api/v1/documents/${documentId}/cancel`);
+  }
+
+  async retryDocumentIngest<T = unknown>(documentId: string): Promise<T> {
+    return this.post<T>(`/api/v1/documents/${documentId}/retry`);
+  }
+
   async postForm<T>(path: string, formData: FormData, options?: FetchOptions): Promise<T> {
     // Do not set Content-Type — browser must add multipart boundary.
     const { token, _skipRefresh, ...fetchInit } = options ?? {};

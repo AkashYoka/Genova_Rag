@@ -135,6 +135,9 @@ class Settings(BaseSettings):
     DOC_PROCESSING_MAX_RETRIES: int = 3
     DOC_PROCESSING_RETRY_DELAY_SECONDS: int = 30
     DOC_CLEANUP_MAX_AGE_DAYS: int = 90
+    # Max documents concurrently ``processing`` per user (others stay queued).
+    INGEST_MAX_ACTIVE_PER_USER: int = 2
+    INGEST_EMBED_BATCH_SIZE: int = 50
 
     # ── File Upload ──────────────────────────────────────
     UPLOAD_DIR: str = "./data/uploads"

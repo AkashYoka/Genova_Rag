@@ -171,10 +171,32 @@ def process_document(
     """
     with get_db_session() as db:
         doc = db.query(Document).filter(Document.id == document_id).first()
-        if doc:
-            doc.processing_started_at = datetime.now(timezone.utc)
-            doc.retry_count = (doc.retry_count or 0) + 1
-            db.commit()
+        if not doc:
+            logger.info(
+                "Skipping ingest task; document %s no longer exists", document_id
+            )
+            return {"document_id": document_id, "status": "missing"}
+        if bool(getattr(doc, "is_deleted", False)) or bool(
+            getattr(doc, "cancel_requested", False)
+        ):
+            logger.info(
+                "Skipping ingest task; document %s is trashed/cancelled",
+                document_id,
+            )
+            return {"document_id": document_id, "status": "cancelled"}
+        if (doc.status or "") == "paused" and not bool(
+            getattr(doc, "pause_requested", False)
+        ):
+            logger.info(
+                "Skipping ingest task; document %s is paused",
+                document_id,
+            )
+            return {"document_id": document_id, "status": "paused"}
+        doc.processing_started_at = datetime.now(timezone.utc)
+        doc.retry_count = (doc.retry_count or 0) + 1
+        if self.request.id:
+            doc.celery_task_id = self.request.id
+        db.commit()
 
     logger.info("Dispatching ingestion pipeline for document: %s", original_name)
 
@@ -194,7 +216,12 @@ def process_document(
         )
         with get_db_session() as db:
             doc = db.query(Document).filter(Document.id == document_id).first()
-            if doc and self.request.retries >= (self.max_retries or 3) - 1:
+            if (
+                doc
+                and not bool(getattr(doc, "is_deleted", False))
+                and not bool(getattr(doc, "cancel_requested", False))
+                and self.request.retries >= (self.max_retries or 3) - 1
+            ):
                 doc.status = "failed"
                 doc.last_error_traceback = traceback.format_exc()[:2000]
                 doc.processing_progress = 0
@@ -204,6 +231,9 @@ def process_document(
     with get_db_session() as db:
         doc = db.query(Document).filter(Document.id == document_id).first()
         final_status = doc.status if doc else "unknown"
+
+    if final_status in ("cancelled", "paused"):
+        return {"document_id": document_id, "status": final_status}
 
     if final_status == "failed":
         raise RuntimeError(

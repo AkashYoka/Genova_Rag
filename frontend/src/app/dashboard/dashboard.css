@@ -1547,7 +1547,8 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
   background: var(--gd-surface);
   flex: 1 1 0;
   min-height: 0;
-  overflow: auto;
+  overflow-x: hidden;
+  overflow-y: auto;
   overscroll-behavior: contain;
 }
 
@@ -1558,6 +1559,13 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
   text-align: left;
 }
 
+.genova-docs-table tbody td:last-child {
+  overflow: hidden;
+  white-space: nowrap;
+  width: 6.5rem;
+  max-width: 6.5rem;
+}
+
 .genova-docs-table thead th {
   position: sticky;
   top: 0;
@@ -1565,9 +1573,10 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
   background: var(--gd-surface);
   border-bottom: 1px solid var(--gd-border);
   padding: 9px 12px;
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 500;
-  color: var(--gd-muted);
+  letter-spacing: 0.02em;
+  color: var(--gd-faint);
   white-space: nowrap;
 }
 
@@ -1577,6 +1586,7 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
   border-bottom: 1px solid var(--gd-rule);
   vertical-align: middle;
   color: var(--gd-text);
+  overflow: hidden;
 }
 
 .genova-docs-table tbody tr {
@@ -1686,13 +1696,12 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
 }
 
 .genova-docs-table thead th {
-  padding: 10px 14px;
+  padding: 8px 12px;
   background: var(--gd-ground);
-  font-weight: 500;
 }
 
 .genova-docs-table tbody td {
-  padding: 12px 14px;
+  padding: 10px 12px;
 }
 
 .genova-docs-table tbody tr.is-selected {
@@ -1701,6 +1710,15 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
 
 .genova-docs-table tbody tr:focus-within {
   background: color-mix(in oklab, var(--gd-raised) 55%, transparent);
+}
+
+.genova-docs-table tbody td:nth-child(2) {
+  /* Name column takes remaining space under table-layout: fixed */
+  width: auto;
+}
+
+.genova-docs-panel {
+  overflow-x: hidden;
 }
 
 @media (max-width: 767px) {
@@ -1717,7 +1735,7 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
 /* Tablet: keep only name, status and actions — fixed widths would starve the name. */
 @media (max-width: 1023px) {
   .genova-docs-table {
-    table-layout: auto;
+    table-layout: fixed;
   }
 
   .genova-docs-table thead th:first-child,
@@ -1725,7 +1743,14 @@ body:has(.genova-notes.is-expanded) .ck.ck-balloon-panel {
     width: 34px;
   }
 
+  .genova-docs-table thead th:nth-child(3),
+  .genova-docs-table tbody td:nth-child(3) {
+    width: 5rem;
+  }
+
   .genova-docs-table tbody td:last-child {
+    width: 6.5rem;
+    max-width: 6.5rem;
     white-space: nowrap;
   }
 }

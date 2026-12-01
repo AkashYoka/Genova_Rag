@@ -271,6 +271,10 @@ def store_chunks(
     filename: str,
     user_id: str,
     on_progress: Optional[Callable[[int, int], None]] = None,
+    *,
+    resume_from_batch: int = 0,
+    batch_size: int = 50,
+    on_batch_committed: Optional[Callable[[int, int], None]] = None,
 ) -> int:
     """Embed + upsert chunks into Chroma; rebuild BM25 for the same document.
 
@@ -278,30 +282,13 @@ def store_chunks(
         chunks: Dicts with at least text, page, chunk_index (from chunker).
         document_id / filename / user_id: ownership + metadata.
         on_progress: Optional callback ``(stored_count, total_count)`` after each batch.
+        resume_from_batch: Skip the first N committed batches (pause/resume).
+        batch_size: Embedding / Chroma write batch size.
+        on_batch_committed: Optional ``(batches_done, total_batches)`` after each
+            successful Chroma write — used for ingest checkpoints.
 
     Returns:
-        Number of chunks added (0 if chunks empty).
-
-    Exact example (index path)
-    --------------------------
-    chunks = [{
-      "text": "Recommended dosage for chronic spontaneous urticaria: "
-              "150 mg or 300 mg SC every 4 weeks.",  # ILLUSTRATIVE label excerpt
-      "page": 9,
-      "chunk_index": 42,
-      "chunk_type": "text",
-    }]
-    document_id=_EX_DOC, filename=_EX_FILE, user_id=_EX_USER
-
-    Steps in code order:
-      1) generate_captions_for_chunks(chunks)          # optional; warn on fail
-      2) get_embedding_model().embed_documents(batch)  # search_document: prefix
-      3) delete_document_chunks(document_id, user_id)  # only after embeddings succeed
-      4) store_bm25_index(chunks, ...)                 # bm25.py
-      5) collection.add(ids=[f"{document_id}_{chunk_index}"], embeddings, metadatas, documents)
-    OUT: 1 (or N for full PDF; prior session noted ~217 chunks for Xolair — ILLUSTRATIVE count)
-
-    Fallbacks: BM25/vision failures are logged; Chroma add still proceeds if BM25 fails.
+        Number of chunks represented in the final index (len(chunks)).
     """
     if not chunks:
         return 0
@@ -319,41 +306,39 @@ def store_chunks(
     embedding_model = get_embedding_model()
     collection_name = get_collection_name(user_id)
 
-    # ── Prepare batch data ───────────────────────────
+    # Ensure stable chunk_index for id generation / resume.
+    for idx, chunk in enumerate(chunks):
+        if chunk.get("chunk_index") is None:
+            chunk["chunk_index"] = idx
+
     texts = [chunk["text"] for chunk in chunks]
     ids = [f"{document_id}_{chunk['chunk_index']}" for chunk in chunks]
     metadatas = [_chunk_metadata(chunk, filename, document_id) for chunk in chunks]
 
-    # ── Embed in batches BEFORE touching the live index ──
-    # A reindex must not destroy the previous vectors/BM25 index when embedding
-    # fails (network error, provider outage). Deletion happens only after every
-    # batch has been embedded successfully.
-    batch_size = 50
-    embedded_batches = []
-    for i in range(0, len(texts), batch_size):
-        batch_texts = texts[i:i + batch_size]
-        batch_ids = ids[i:i + batch_size]
-        batch_metadatas = metadatas[i:i + batch_size]
+    batch_size = max(1, int(batch_size or 50))
+    total_batches = (len(texts) + batch_size - 1) // batch_size
+    start_batch = max(0, min(int(resume_from_batch or 0), total_batches))
 
-        # Generate embeddings outside the Chroma lock (network / Ollama).
+    # Fresh run: wipe prior vectors only once, before the first new batch write.
+    # Resume: keep already-written batches and append the remainder.
+    wiped = start_batch > 0
+
+    total_stored = start_batch * batch_size
+    if total_stored > len(texts):
+        total_stored = len(texts)
+
+    for batch_idx in range(start_batch, total_batches):
+        i = batch_idx * batch_size
+        batch_texts = texts[i : i + batch_size]
+        batch_ids = ids[i : i + batch_size]
+        batch_metadatas = metadatas[i : i + batch_size]
+
         embeddings = embedding_model.embed_documents(batch_texts)
-        embedded_batches.append(
-            (batch_ids, embeddings, batch_metadatas, batch_texts)
-        )
 
-    # Replace the old document index only now that new embeddings are ready.
-    delete_document_chunks(document_id, user_id)
+        if not wiped:
+            delete_document_chunks(document_id, user_id)
+            wiped = True
 
-    # Build and store BM25 index
-    from app.rag.retrieval.bm25 import store_bm25_index
-    try:
-        store_bm25_index(chunks, document_id, filename, user_id)
-    except Exception as e:
-        logger.error(f"Could not build BM25 index: {e}")
-
-    # ── Upsert embedded batches ──────────────────────
-    total_stored = 0
-    for batch_ids, embeddings, batch_metadatas, batch_texts in embedded_batches:
         def _add_batch(
             _ids=batch_ids,
             _embeddings=embeddings,
@@ -365,7 +350,9 @@ def store_chunks(
                 name=collection_name,
                 metadata={"hnsw:space": "cosine"},
             )
-            collection.add(
+            # Prefer upsert so a resumed overlapping batch is idempotent.
+            add_fn = getattr(collection, "upsert", None) or collection.add
+            add_fn(
                 ids=_ids,
                 embeddings=_embeddings,
                 metadatas=_metadatas,
@@ -373,12 +360,27 @@ def store_chunks(
             )
 
         _chroma_retry("collection.add", _add_batch)
-        total_stored += len(batch_texts)
+        total_stored = min(len(texts), total_stored + len(batch_texts))
+        batches_done = batch_idx + 1
         if on_progress:
             on_progress(total_stored, len(texts))
+        if on_batch_committed:
+            on_batch_committed(batches_done, total_batches)
 
-    logger.info(f"Stored {total_stored} chunks for document {document_id}")
-    return total_stored
+    # Rebuild BM25 only after all batches are present.
+    from app.rag.retrieval.bm25 import store_bm25_index
+    try:
+        store_bm25_index(chunks, document_id, filename, user_id)
+    except Exception as e:
+        logger.error(f"Could not build BM25 index: {e}")
+
+    logger.info(
+        "Stored %s chunks for document %s (resumed_from_batch=%s)",
+        len(texts),
+        document_id,
+        start_batch,
+    )
+    return len(texts)
 
 
 def query_chunks(

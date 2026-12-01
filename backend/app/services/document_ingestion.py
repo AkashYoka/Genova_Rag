@@ -26,8 +26,13 @@ _progress_pending: dict[str, tuple[int, str, str | None]] = {}
 
 
 def _update_progress(document_id: str, progress: int, stage: str, error: str = None):
-    """Update document progress fields in the database (debounced)."""
+    """Update document progress fields in the database (debounced).
+
+    Raises ``IngestCancelled`` when the document is trashed or cancel-flagged so
+    nested progress callbacks stop further work.
+    """
     from app.database import SessionLocal
+    from app.services.ingest_control import IngestCancelled, IngestPaused
 
     min_interval_ms = int(
         getattr(settings, "PDF_INGEST_PROGRESS_MIN_INTERVAL_MS", 750) or 0
@@ -42,6 +47,8 @@ def _update_progress(document_id: str, progress: int, stage: str, error: str = N
             and (now - last) * 1000.0 < float(min_interval_ms)
         ):
             _progress_pending[document_id] = (int(progress), stage, error)
+            # Still enforce cancel/pause on the debounce path.
+            _raise_if_ingest_cancelled(document_id)
             return
         _progress_pending.pop(document_id, None)
         _progress_last_write[document_id] = now
@@ -49,14 +56,68 @@ def _update_progress(document_id: str, progress: int, stage: str, error: str = N
     db = SessionLocal()
     try:
         doc = db.query(Document).filter(Document.id == document_id).first()
-        if doc:
-            doc.processing_progress = progress
-            doc.processing_stage = stage
-            if error:
-                doc.error_message = error
-            db.commit()
+        if not doc:
+            raise IngestCancelled("document_missing")
+        if bool(getattr(doc, "is_deleted", False)):
+            raise IngestCancelled("trashed")
+        if bool(getattr(doc, "cancel_requested", False)):
+            raise IngestCancelled("cancel_requested")
+        if (doc.status or "") == "cancelled":
+            raise IngestCancelled("status_cancelled")
+        if bool(getattr(doc, "pause_requested", False)) or (doc.status or "") in (
+            "pausing",
+            "paused",
+        ):
+            raise IngestPaused("pause_requested")
+        doc.processing_progress = progress
+        doc.processing_stage = stage
+        if error:
+            doc.error_message = error
+        db.commit()
+    except (IngestCancelled, IngestPaused):
+        raise
     except Exception as e:
         logger.warning("Failed to update progress for %s: %s", document_id, e)
+    finally:
+        db.close()
+
+
+def _raise_if_ingest_cancelled(document_id: str) -> None:
+    from app.services.ingest_control import assert_ingest_allowed
+
+    assert_ingest_allowed(document_id)
+
+
+def _flush_pending_progress(document_id: str) -> None:
+    """Write any debounced progress value immediately (best-effort)."""
+    from app.database import SessionLocal
+    from app.services.ingest_control import IngestCancelled, IngestPaused
+
+    with _progress_lock:
+        pending = _progress_pending.pop(document_id, None)
+        if not pending:
+            return
+        progress, stage, error = pending
+        _progress_last_write[document_id] = time.monotonic()
+
+    db = SessionLocal()
+    try:
+        doc = db.query(Document).filter(Document.id == document_id).first()
+        if not doc:
+            return
+        if bool(getattr(doc, "is_deleted", False)) or bool(
+            getattr(doc, "cancel_requested", False)
+        ):
+            return
+        if (doc.status or "") in ("cancelled", "paused", "ready", "failed"):
+            return
+        doc.processing_progress = int(progress)
+        doc.processing_stage = stage
+        if error:
+            doc.error_message = error
+        db.commit()
+    except Exception as exc:
+        logger.debug("Progress flush skipped for %s: %s", document_id, exc)
     finally:
         db.close()
 
@@ -128,9 +189,22 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
         IngestPipeline,
     )
 
+    from app.services.ingest_control import (
+        IngestCancelled,
+        IngestPaused,
+        assert_ingest_allowed,
+        load_checkpoint,
+        mark_ingest_aborted,
+        mark_ingest_paused,
+        mark_stage_completed,
+        persist_checkpoint,
+        should_skip_stage,
+    )
+
     db = SessionLocal()
     cleanup_path: str | None = None
     ctx: IngestContext | None = None
+    checkpoint: dict = {}
     try:
         doc = db.query(Document).filter(
             Document.id == document_id,
@@ -139,12 +213,37 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
         if not doc:
             logger.error("Document %s not found for ingestion", document_id)
             return
+        if bool(getattr(doc, "cancel_requested", False)) or (doc.status or "") == "cancelled":
+            logger.info(
+                "Skipping ingest for cancelled document %s", document_id
+            )
+            return
+        if (doc.status or "") == "paused" and not bool(
+            getattr(doc, "pause_requested", False)
+        ):
+            # Paused docs only run when explicitly resumed (status → pending).
+            logger.info("Skipping ingest for paused document %s", document_id)
+            return
+
+        checkpoint = load_checkpoint(doc)
+
+        # Honor a pause requested while the job was still queued.
+        if bool(getattr(doc, "pause_requested", False)) or (doc.status or "") == "pausing":
+            mark_ingest_paused(document_id, checkpoint, reason="pause_requested")
+            logger.info(
+                "Ingest paused before start for document %s", document_id
+            )
+            return
 
         doc.status = "processing"
         doc.processing_stage = STAGE_MATERIALIZE
-        doc.processing_progress = 5
+        # Preserve progress when resuming mid-pipeline.
+        if int(doc.processing_progress or 0) < 5:
+            doc.processing_progress = 5
         doc.error_message = None
         doc.last_error_traceback = None
+        doc.cancel_requested = False
+        doc.pause_requested = False
         db.commit()
 
         requested_strategy = (
@@ -165,6 +264,17 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
 
         def _on_progress(stage: str, pct: int) -> None:
             _update_progress(document_id, int(pct), stage)
+
+        def _save_stage(stage: str, *, chunk_count: int | None = None) -> None:
+            nonlocal checkpoint
+            checkpoint = mark_stage_completed(
+                checkpoint,
+                stage,
+                page_count=ctx.page_count if ctx else None,
+                chunk_count=chunk_count,
+            )
+            persist_checkpoint(document_id, checkpoint)
+            doc.ingest_checkpoint = json.dumps(checkpoint, ensure_ascii=False)
 
         pipeline = IngestPipeline(ctx, on_progress=_on_progress)
 
@@ -187,6 +297,9 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
 
         try:
             pipeline.run_stage(STAGE_MATERIALIZE, _stage_materialize)
+            _save_stage(STAGE_MATERIALIZE)
+        except (IngestCancelled, IngestPaused):
+            raise
         except Exception as exc:
             doc.status = "failed"
             doc.processing_progress = 0
@@ -197,6 +310,13 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
             return
 
         ext = ctx.filepath.rsplit(".", 1)[-1].lower()
+        # Skip rebuild of layout/chunks only when every durable post-index stage
+        # is already complete (nothing left that needs in-memory chunks).
+        skip_pre_index = (
+            should_skip_stage(checkpoint, STAGE_EMBED_INDEX)
+            and should_skip_stage(checkpoint, STAGE_HIERARCHY)
+            and should_skip_stage(checkpoint, STAGE_ENRICHMENT)
+        )
 
         # ── layout_extract (PDF only; includes unified table plan) ─────────
         def _stage_layout_extract() -> None:
@@ -220,8 +340,15 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
             doc.page_count = ctx.page_count
             db.commit()
 
-        if ext == "pdf":
+        if skip_pre_index:
+            logger.info(
+                "INGEST_STAGE skip document_id=%s stage=%s reason=checkpoint_embed_done",
+                document_id,
+                STAGE_LAYOUT_EXTRACT,
+            )
+        elif ext == "pdf":
             pipeline.run_stage(STAGE_LAYOUT_EXTRACT, _stage_layout_extract)
+            _save_stage(STAGE_LAYOUT_EXTRACT)
         else:
             # Non-PDF: skip layout stage record for clarity.
             logger.info(
@@ -338,9 +465,23 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                     used_fallback=not bool(ctx.chunk_hierarchy),
                 )
 
-        pipeline.run_stage(STAGE_SEMANTIC_CHUNK, _stage_semantic_chunk)
+        if skip_pre_index:
+            logger.info(
+                "INGEST_STAGE skip document_id=%s stage=%s reason=checkpoint_embed_done",
+                document_id,
+                STAGE_SEMANTIC_CHUNK,
+            )
+            ctx.chunks = []
+            ctx.store_chunk_list = []
+            ctx.document_chunk_count = int(checkpoint.get("chunk_count") or doc.chunk_count or 0)
+            ctx.indexed_chunk_count = ctx.document_chunk_count
+            ctx.page_count = int(checkpoint.get("page_count") or doc.page_count or 0)
+        else:
+            pipeline.run_stage(STAGE_SEMANTIC_CHUNK, _stage_semantic_chunk)
+            chunk_n = len(list(ctx.chunks or []))
+            _save_stage(STAGE_SEMANTIC_CHUNK, chunk_count=chunk_n)
 
-        if not ctx.chunks:
+        if not skip_pre_index and not ctx.chunks:
             doc.status = "failed"
             doc.processing_progress = 0
             doc.processing_stage = "failed"
@@ -370,9 +511,11 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                     chunk["bbox"] = str(page_caps[idx]["bbox"])
                 fig_counters[page] = idx + 1
 
-        pipeline.run_stage(
-            STAGE_IMAGE_CAPTIONS, _stage_image_captions, fatal=False
-        )
+        if not skip_pre_index:
+            pipeline.run_stage(
+                STAGE_IMAGE_CAPTIONS, _stage_image_captions, fatal=False
+            )
+            _save_stage(STAGE_IMAGE_CAPTIONS)
 
         # ── table_rag ──────────────────────────────────────────────────────
         def _stage_table_rag() -> None:
@@ -409,32 +552,41 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                 len(ctx.table_records),
             )
 
-        try:
-            pipeline.run_stage(STAGE_TABLE_RAG, _stage_table_rag)
-        except Exception as exc:
-            logger.warning(
-                "TableRAG indexing failed for document %s (continuing text RAG): %s",
-                document_id,
-                exc,
-            )
-            ctx.store_chunk_list = list(ctx.chunks)
-            ctx.table_records = []
+        if not skip_pre_index:
             try:
-                from app.rag.table_rag.store import delete_document_tables
-
-                delete_document_tables(document_id, db=db)
-            except Exception as clear_exc:
-                logger.warning(
-                    "Failed to clear stale document_tables for %s: %s",
-                    document_id,
-                    clear_exc,
+                pipeline.run_stage(STAGE_TABLE_RAG, _stage_table_rag)
+                _save_stage(
+                    STAGE_TABLE_RAG,
+                    chunk_count=len(list(ctx.store_chunk_list or ctx.chunks or [])),
                 )
+            except (IngestCancelled, IngestPaused):
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "TableRAG indexing failed for document %s (continuing text RAG): %s",
+                    document_id,
+                    exc,
+                )
+                ctx.store_chunk_list = list(ctx.chunks)
+                ctx.table_records = []
+                try:
+                    from app.rag.table_rag.store import delete_document_tables
 
-        if not ctx.store_chunk_list:
-            ctx.store_chunk_list = list(ctx.chunks)
+                    delete_document_tables(document_id, db=db)
+                except Exception as clear_exc:
+                    logger.warning(
+                        "Failed to clear stale document_tables for %s: %s",
+                        document_id,
+                        clear_exc,
+                    )
+
+            if not ctx.store_chunk_list:
+                ctx.store_chunk_list = list(ctx.chunks)
 
         # ── embed_index ────────────────────────────────────────────────────
         def _stage_embed_index() -> None:
+            nonlocal checkpoint
+
             def _on_embed_progress(stored: int, total: int) -> None:
                 if total <= 0:
                     return
@@ -443,19 +595,58 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                     STAGE_EMBED_INDEX, pipeline.map_nested(STAGE_EMBED_INDEX, local)
                 )
 
+            resume_from = 0
+            prior_count = int(checkpoint.get("chunk_count") or 0)
+            current_count = len(list(ctx.store_chunk_list or []))
+            if prior_count > 0 and prior_count == current_count:
+                resume_from = int(checkpoint.get("embed_batches_done") or 0)
+
+            embed_batch_size = max(
+                1, int(getattr(settings, "INGEST_EMBED_BATCH_SIZE", 50) or 50)
+            )
+
+            def _on_batch_committed(batches_done: int, total_batches: int) -> None:
+                nonlocal checkpoint
+                checkpoint["embed_batches_done"] = int(batches_done)
+                checkpoint["embed_batch_size"] = embed_batch_size
+                checkpoint["chunk_count"] = len(list(ctx.store_chunk_list or []))
+                persist_checkpoint(document_id, checkpoint)
+                # Cooperative pause/cancel between embedding batches.
+                assert_ingest_allowed(document_id)
+
             ctx.indexed_chunk_count = store_chunks(
                 chunks=ctx.store_chunk_list,
                 document_id=document_id,
                 filename=original_name,
                 user_id=user_id,
                 on_progress=_on_embed_progress,
+                resume_from_batch=resume_from,
+                batch_size=embed_batch_size,
+                on_batch_committed=_on_batch_committed,
             )
 
-        pipeline.run_stage(STAGE_EMBED_INDEX, _stage_embed_index)
+        if should_skip_stage(checkpoint, STAGE_EMBED_INDEX):
+            logger.info(
+                "INGEST_STAGE skip document_id=%s stage=%s reason=checkpoint",
+                document_id,
+                STAGE_EMBED_INDEX,
+            )
+            ctx.indexed_chunk_count = int(
+                checkpoint.get("chunk_count") or doc.chunk_count or 0
+            )
+            ctx.store_chunk_list = list(ctx.chunks or [])
+        else:
+            pipeline.run_stage(STAGE_EMBED_INDEX, _stage_embed_index)
+            _save_stage(
+                STAGE_EMBED_INDEX,
+                chunk_count=len(list(ctx.store_chunk_list or [])),
+            )
+            checkpoint["embed_batches_done"] = 0
+            persist_checkpoint(document_id, checkpoint)
 
         hierarchy_chunks = [
             c
-            for c in ctx.store_chunk_list
+            for c in (ctx.store_chunk_list or ctx.chunks or [])
             if str(c.get("chunk_type") or "")
             not in (
                 "table_summary",
@@ -465,7 +656,9 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                 "table_row_window",
             )
         ]
-        ctx.document_chunk_count = len(hierarchy_chunks)
+        ctx.document_chunk_count = len(hierarchy_chunks) or int(
+            checkpoint.get("chunk_count") or 0
+        )
 
         # ── hierarchy ──────────────────────────────────────────────────────
         def _stage_hierarchy() -> None:
@@ -492,10 +685,20 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                 },
             )
 
-        pipeline.run_stage(STAGE_HIERARCHY, _stage_hierarchy, fatal=False)
+        if should_skip_stage(checkpoint, STAGE_HIERARCHY):
+            logger.info(
+                "INGEST_STAGE skip document_id=%s stage=%s reason=checkpoint",
+                document_id,
+                STAGE_HIERARCHY,
+            )
+        else:
+            pipeline.run_stage(STAGE_HIERARCHY, _stage_hierarchy, fatal=False)
+            _save_stage(STAGE_HIERARCHY)
 
-        doc.chunk_strategy = ctx.chunk_strategy
-        doc.index_version = ctx.chunk_index_version
+        if ctx.chunk_strategy:
+            doc.chunk_strategy = ctx.chunk_strategy
+        if ctx.chunk_index_version:
+            doc.index_version = ctx.chunk_index_version
         report_payload = dict(ctx.chunk_report or {})
         report_payload["ingest_pipeline"] = ctx.report()
         doc.chunking_report = json.dumps(report_payload, ensure_ascii=False)
@@ -569,7 +772,23 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                         exc,
                     )
 
-        pipeline.run_stage(STAGE_ENRICHMENT, _stage_enrichment, fatal=False)
+        if should_skip_stage(checkpoint, STAGE_ENRICHMENT):
+            logger.info(
+                "INGEST_STAGE skip document_id=%s stage=%s reason=checkpoint",
+                document_id,
+                STAGE_ENRICHMENT,
+            )
+        else:
+            pipeline.run_stage(STAGE_ENRICHMENT, _stage_enrichment, fatal=False)
+            _save_stage(STAGE_ENRICHMENT)
+
+        # Final gate: trash/cancel/pause during the last stage must not flip to ready.
+        assert_ingest_allowed(document_id)
+        db.refresh(doc)
+        if doc.is_deleted or bool(getattr(doc, "cancel_requested", False)):
+            raise IngestCancelled("trashed" if doc.is_deleted else "cancel_requested")
+        if bool(getattr(doc, "pause_requested", False)):
+            raise IngestPaused("pause_requested")
 
         doc.chunk_count = ctx.document_chunk_count
         doc.status = "ready"
@@ -577,6 +796,15 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
         doc.processing_stage = STAGE_COMPLETED
         doc.completed_at = datetime.now(timezone.utc)
         doc.error_message = None
+        doc.cancel_requested = False
+        doc.pause_requested = False
+        checkpoint = mark_stage_completed(
+            checkpoint,
+            STAGE_COMPLETED,
+            page_count=ctx.page_count,
+            chunk_count=ctx.document_chunk_count,
+        )
+        doc.ingest_checkpoint = json.dumps(checkpoint, ensure_ascii=False)
         # Refresh report with completed stages.
         report_payload = dict(ctx.chunk_report or {})
         report_payload["ingest_pipeline"] = ctx.report()
@@ -592,6 +820,22 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
             [s.name for s in ctx.stages],
         )
 
+    except IngestPaused as pause_exc:
+        logger.info(
+            "Ingestion paused for %s reason=%s",
+            document_id,
+            pause_exc.reason,
+        )
+        _flush_pending_progress(document_id)
+        mark_ingest_paused(document_id, checkpoint, reason=pause_exc.reason)
+    except IngestCancelled as cancel_exc:
+        logger.info(
+            "Ingestion cancelled for %s reason=%s",
+            document_id,
+            cancel_exc.reason,
+        )
+        _flush_pending_progress(document_id)
+        mark_ingest_aborted(document_id, cancel_exc.reason)
     except Exception as e:
         logger.error("Ingestion error for %s: %s", document_id, e)
         db.rollback()
@@ -600,28 +844,46 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                 Document.id == document_id,
                 Document.is_deleted.is_(False),
             ).first()
-            if doc:
-                doc.status = "failed"
-                doc.processing_progress = 0
-                doc.processing_stage = "failed"
-                doc.error_message = str(e)[:500]
-                doc.last_error_traceback = traceback.format_exc()[:2000]
-                if ctx is not None:
-                    try:
-                        report_payload = dict(ctx.chunk_report or {})
-                        report_payload["ingest_pipeline"] = ctx.report()
-                        doc.chunking_report = json.dumps(
-                            report_payload, ensure_ascii=False
-                        )
-                    except Exception:
-                        pass
-                db.commit()
+            if doc and not bool(getattr(doc, "cancel_requested", False)):
+                if bool(getattr(doc, "pause_requested", False)):
+                    mark_ingest_paused(document_id, checkpoint, reason="pause_requested")
+                else:
+                    doc.status = "failed"
+                    doc.processing_progress = 0
+                    doc.processing_stage = "failed"
+                    doc.error_message = str(e)[:500]
+                    doc.last_error_traceback = traceback.format_exc()[:2000]
+                    if ctx is not None:
+                        try:
+                            report_payload = dict(ctx.chunk_report or {})
+                            report_payload["ingest_pipeline"] = ctx.report()
+                            doc.chunking_report = json.dumps(
+                                report_payload, ensure_ascii=False
+                            )
+                        except Exception:
+                            pass
+                    db.commit()
         except Exception:
             logger.exception("Failed to mark document %s as failed", document_id)
     finally:
+        _flush_pending_progress(document_id)
         if cleanup_path:
             try:
                 Path(cleanup_path).unlink(missing_ok=True)
             except Exception:
                 logger.warning("Could not remove temp ingest file %s", cleanup_path)
-        db.close()
+        try:
+            db.close()
+        except Exception:
+            pass
+        # Free the per-user slot so the next pending upload can start.
+        try:
+            from app.services.ingest_scheduler import schedule_next_for_user
+
+            schedule_next_for_user(str(user_id))
+        except Exception as sched_exc:
+            logger.warning(
+                "Failed to schedule next ingest for user %s: %s",
+                user_id,
+                sched_exc,
+            )

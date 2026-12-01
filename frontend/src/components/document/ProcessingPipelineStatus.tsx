@@ -65,21 +65,58 @@ function activeStepIndex(
   if (status === "ready" || s === "completed" || pct === 100) {
     return INGEST_PIPELINE.length;
   }
-  if (status === "failed") {
-    if (s === "embedding" || (pct != null && pct >= 55)) return 3;
-    if (s === "chunking" || (pct != null && pct >= 30)) return 2;
-    if (s === "extracting" || (pct != null && pct >= 10)) return 1;
+  if (status === "failed" || status === "cancelled") {
+    if (
+      s === "embedding" ||
+      s === "embed_index" ||
+      s === "hierarchy" ||
+      s === "enrichment" ||
+      (pct != null && pct >= 55)
+    )
+      return 3;
+    if (
+      s === "chunking" ||
+      s === "semantic_chunk" ||
+      s === "image_captions" ||
+      s === "table_rag" ||
+      (pct != null && pct >= 30)
+    )
+      return 2;
+    if (
+      s === "extracting" ||
+      s === "layout_extract" ||
+      s === "materialize" ||
+      (pct != null && pct >= 10)
+    )
+      return 1;
     return 0;
   }
   if (status === "pending" || s === "queued") {
     return 1;
   }
 
-  if (s === "extracting") return 1;
-  if (s === "chunking") return 2;
-  if (s === "embedding") {
+  if (s === "extracting" || s === "layout_extract" || s === "materialize")
+    return 1;
+  if (
+    s === "chunking" ||
+    s === "semantic_chunk" ||
+    s === "image_captions" ||
+    s === "table_rag"
+  )
+    return 2;
+  if (s === "embedding" || s === "embed_index") {
     if (pct != null && pct >= 90) return 4;
     return 3;
+  }
+  if (s === "hierarchy" || s === "enrichment" || s === "store") return 4;
+  if (s === "paused") {
+    if (pct != null) {
+      if (pct >= 92) return 4;
+      if (pct >= 55) return 3;
+      if (pct >= 30) return 2;
+      if (pct >= 10) return 1;
+    }
+    return 1;
   }
 
   if (pct != null) {
@@ -99,7 +136,7 @@ function stepState(
   status: PipelineDocStatus,
 ): StepState {
   if (status === "ready" || active >= INGEST_PIPELINE.length) return "done";
-  if (status === "failed") {
+  if (status === "failed" || status === "cancelled") {
     if (index < active) return "done";
     if (index === active) return "failed";
     return "upcoming";
@@ -120,6 +157,11 @@ type Props = {
   processingProgress?: number | null;
   errorMessage?: string | null;
   className?: string;
+  /**
+   * Compact table label: percent while indexing, Ready when done.
+   * Hover still shows the full ingest timeline.
+   */
+  compact?: boolean;
 };
 
 export default function ProcessingPipelineStatus({
@@ -128,6 +170,7 @@ export default function ProcessingPipelineStatus({
   processingProgress,
   errorMessage,
   className,
+  compact = false,
 }: Props) {
   const active = useMemo(
     () => activeStepIndex(status, processingStage, processingProgress),
@@ -139,23 +182,74 @@ export default function ProcessingPipelineStatus({
       ? Math.max(0, Math.min(100, Math.round(processingProgress)))
       : null;
 
-  const triggerLabel =
-    status === "ready"
+  const stageHint = (() => {
+    const s = (processingStage || "").toLowerCase();
+    if (!s || s === "queued" || s === "paused" || s === "cancelled" || s === "failed")
+      return null;
+    const labels: Record<string, string> = {
+      materialize: "Loading",
+      layout_extract: "Extracting",
+      semantic_chunk: "Chunking",
+      image_captions: "Captions",
+      table_rag: "Tables",
+      embed_index: "Embedding",
+      hierarchy: "Structure",
+      enrichment: "Enriching",
+      completed: "Done",
+    };
+    return labels[s] || null;
+  })();
+
+  const triggerLabel = compact
+    ? status === "ready"
       ? "Ready"
       : status === "failed"
         ? "Failed"
-        : status === "pending"
-          ? "Queued"
-          : percent != null
-            ? `${percent}%`
-            : "Indexing";
+        : status === "cancelled"
+          ? "Cancelled"
+          : status === "paused" || status === "pausing"
+            ? percent != null
+              ? `${percent}%`
+              : "—"
+            : percent != null && percent > 0
+              ? `${percent}%`
+              : "…"
+    : status === "ready"
+      ? "Ready"
+      : status === "failed"
+        ? "Failed"
+        : status === "cancelled"
+          ? "Cancelled"
+          : status === "paused"
+            ? percent != null
+              ? `Paused ${percent}%`
+              : "Paused"
+            : status === "pausing"
+              ? percent != null
+                ? `Pausing ${percent}%`
+                : "Pausing"
+              : status === "pending"
+                ? "Queued"
+                : percent != null
+                  ? stageHint
+                    ? `${stageHint} ${percent}%`
+                    : `${percent}%`
+                  : stageHint || "Indexing";
 
-  const showSpinner = status === "processing" || status === "pending";
+  const showSpinner =
+    status === "processing" ||
+    status === "pending" ||
+    status === "queued" ||
+    status === "pausing";
+
+  const showPausedHint =
+    compact && (status === "paused" || status === "pausing");
 
   return (
     <TooltipProvider delay={120}>
       <Tooltip>
         <TooltipTrigger
+          type="button"
           className={cn(
             "inline-flex max-w-full cursor-default items-center gap-1.5 text-xs tabular-nums outline-none",
             status === "failed"
@@ -170,7 +264,10 @@ export default function ProcessingPipelineStatus({
           }
         >
           {showSpinner ? (
-            <Loader2 className="h-3 w-3 shrink-0 animate-spin" aria-hidden />
+            <Loader2
+              className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none"
+              aria-hidden
+            />
           ) : status === "ready" ? (
             <span
               className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--gd-positive)]"
@@ -188,12 +285,16 @@ export default function ProcessingPipelineStatus({
             />
           )}
           {triggerLabel}
+          {showPausedHint ? (
+            <span className="text-[var(--gd-faint)]">paused</span>
+          ) : null}
         </TooltipTrigger>
 
         <TooltipContent
           side="right"
           align="start"
           sideOffset={10}
+          showArrow={false}
           className={cn(
             "w-[270px] max-w-[270px] flex-col items-stretch gap-0 rounded-lg border border-[var(--gd-border)]",
             "bg-[var(--gd-surface)] p-3 text-left text-[var(--gd-text)] shadow-md",

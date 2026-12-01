@@ -54,6 +54,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { confirmDialog } from "@/components/ui/app-confirm-dialog";
 import {
   loadSessionAttachments,
   saveSessionAttachments,
@@ -804,7 +805,14 @@ export default function ChatPanel({
   };
 
   const handleClear = async () => {
-    if (!activeDoc || !confirm(t("chat.clearConfirm"))) return;
+    if (!activeDoc) return;
+    const ok = await confirmDialog({
+      title: "Clear chat?",
+      description: t("chat.clearConfirm"),
+      confirmLabel: "Clear chat",
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await api.delete(`/api/v1/chat/history/${activeDoc.id}`);
       setMessages([]);

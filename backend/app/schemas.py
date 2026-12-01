@@ -456,6 +456,8 @@ class DocumentStatusResponse(BaseModel):
     # last_error_traceback is server-only — never serialize stack traces to clients.
     processing_started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
+    pause_requested: Optional[bool] = None
+    cancel_requested: Optional[bool] = None
 
     class Config:
         from_attributes = True

@@ -23,6 +23,7 @@ import { useChatStore, type ChatSession } from "@/store/chat-store";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+import { confirmDialog } from "@/components/ui/app-confirm-dialog";
 import type {
   DocStatusFilter,
   DocTab,
@@ -113,9 +114,13 @@ export default function UnifiedSidebar({
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!window.confirm("Delete this chat session? Its messages will be removed.")) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: "Delete chat?",
+      description: "This chat session and its messages will be removed.",
+      confirmLabel: "Delete chat",
+      destructive: true,
+    });
+    if (!ok) return;
     try {
       await deleteSession(id);
     } catch (err) {

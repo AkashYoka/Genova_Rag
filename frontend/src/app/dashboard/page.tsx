@@ -247,7 +247,10 @@ function DashboardPageContent() {
   }, [router]);
 
   const openDocuments = useCallback(
-    (opts?: { tab?: "active" | "trash"; filter?: "all" | "ready" | "indexing" }) => {
+    (opts?: {
+      tab?: "active" | "trash";
+      filter?: "all" | "ready" | "indexing" | "paused" | "failed";
+    }) => {
       if (opts?.tab) setDocTab(opts.tab);
       if (opts?.filter) setStatusFilter(opts.filter);
       pendingViewRef.current = "documents";

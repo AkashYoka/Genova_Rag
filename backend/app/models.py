@@ -423,6 +423,14 @@ class Document(Base):
     last_error_traceback = Column(LongText, nullable=True)
     processing_started_at = Column(Timestamp, nullable=True)
     completed_at = Column(Timestamp, nullable=True)
+    # Celery task id for the active ingest (or ``local_*`` for BackgroundTasks).
+    # Used to revoke queued work when the document is trashed / cancelled.
+    celery_task_id = Column(String(255), nullable=True)
+    # Cooperative cancel / pause flags — workers check between stages / batches.
+    cancel_requested = Column(Boolean, default=False, nullable=False)
+    pause_requested = Column(Boolean, default=False, nullable=False)
+    # JSON checkpoint: completed stages, embed batch progress, counts.
+    ingest_checkpoint = Column(LongText, nullable=True)
     extracted_urls = Column(LongText, nullable=True)
     keywords = Column(LongText, nullable=True)
     # Auto-detected domain slug (medical, payment, education, …); null until classified.

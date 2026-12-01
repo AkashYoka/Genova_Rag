@@ -28,6 +28,7 @@ import DocumentCard from "./DocumentCard";
 import BulkActionBar from "./BulkActionBar";
 import ProcessingPipelineStatus from "./ProcessingPipelineStatus";
 import { toast } from "sonner";
+import { confirmDialog } from "@/components/ui/app-confirm-dialog";
 
 interface Props {
   documents: DocInfo[];
@@ -118,12 +119,14 @@ export default function DocumentSidebar({
   // ── Bulk delete (active tab) ─────────────────────────────────────────────
   const handleBulkDelete = async () => {
     if (selectedIds.size === 0) return;
-    if (
-      !confirm(
-        `Delete ${selectedIds.size} document${selectedIds.size > 1 ? "s" : ""}? They will be moved to trash.`,
-      )
-    )
-      return;
+    const count = selectedIds.size;
+    const ok = await confirmDialog({
+      title: "Move to trash?",
+      description: `Move ${count} document${count > 1 ? "s" : ""} to trash? You can restore them later.`,
+      confirmLabel: "Move to trash",
+      destructive: true,
+    });
+    if (!ok) return;
 
     setBulkDeleting(true);
     const ids = Array.from(selectedIds);
@@ -183,13 +186,14 @@ export default function DocumentSidebar({
   // ── Bulk permanent delete (trash tab) ────────────────────────────────────
   const handleBulkPermanentDelete = async () => {
     if (selectedIds.size === 0) return;
-    if (
-      !window.confirm(
-        `Permanently delete ${selectedIds.size} document${selectedIds.size > 1 ? "s" : ""}? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+    const count = selectedIds.size;
+    const ok = await confirmDialog({
+      title: "Delete permanently?",
+      description: `Permanently delete ${count} document${count > 1 ? "s" : ""}? This cannot be undone.`,
+      confirmLabel: "Delete forever",
+      destructive: true,
+    });
+    if (!ok) return;
 
     setBulkDeleting(true);
     const ids = Array.from(selectedIds);
@@ -219,13 +223,14 @@ export default function DocumentSidebar({
 
   const handleEmptyTrash = async () => {
     if (trashDocuments.length === 0) return;
-    if (
-      !window.confirm(
-        `Empty trash and permanently delete all ${trashDocuments.length} document${trashDocuments.length > 1 ? "s" : ""}? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+    const count = trashDocuments.length;
+    const ok = await confirmDialog({
+      title: "Empty trash?",
+      description: `Permanently delete all ${count} document${count > 1 ? "s" : ""} in trash? This cannot be undone.`,
+      confirmLabel: "Empty trash",
+      destructive: true,
+    });
+    if (!ok) return;
 
     setEmptyingTrash(true);
     try {
@@ -248,13 +253,13 @@ export default function DocumentSidebar({
     e.stopPropagation();
     const doc = trashDocuments.find((d) => d.id === docId);
     const label = doc?.original_name || "this document";
-    if (
-      !window.confirm(
-        `Permanently delete "${label}"? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+    const ok = await confirmDialog({
+      title: "Delete permanently?",
+      description: `"${label}" will be permanently deleted. This cannot be undone.`,
+      confirmLabel: "Delete forever",
+      destructive: true,
+    });
+    if (!ok) return;
 
     setPermanentDeletingId(docId);
     try {
@@ -376,7 +381,13 @@ export default function DocumentSidebar({
 
   const handleDelete = async (docId: string, e: React.MouseEvent) => {
     e.stopPropagation();
-    if (!confirm(t("documents.deleteConfirm"))) return;
+    const ok = await confirmDialog({
+      title: "Move to trash?",
+      description: t("documents.deleteConfirm"),
+      confirmLabel: "Move to trash",
+      destructive: true,
+    });
+    if (!ok) return;
     setDeleting(docId);
     try {
       await api.delete(`/api/v1/documents/${docId}`);

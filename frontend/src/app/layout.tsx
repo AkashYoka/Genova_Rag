@@ -7,6 +7,7 @@ import I18nProvider from "@/components/providers/I18nProvider";
 import { ThemeProvider } from "@/components/layout/ThemeProvider";
 import MuiProvider from "@/components/providers/MuiProvider";
 import { SonnerToaster } from "@/components/ui/sonner-toaster";
+import { AppConfirmDialogHost } from "@/components/ui/app-confirm-dialog";
 
 const display = Syne({
   variable: "--font-display",
@@ -66,6 +67,7 @@ export default function RootLayout({
                 <TooltipProvider>
                   {children}
                   <SonnerToaster />
+                  <AppConfirmDialogHost />
                 </TooltipProvider>
               </I18nProvider>
             </AuthProvider>

@@ -138,8 +138,18 @@ class IngestPipeline:
         if self.on_progress:
             try:
                 self.on_progress(stage, mapped)
-            except Exception:
-                pass
+            except Exception as exc:
+                # Cooperative cancel/pause must propagate; other errors stay soft.
+                from app.services.ingest_control import IngestCancelled, IngestPaused
+
+                if isinstance(exc, (IngestCancelled, IngestPaused)):
+                    raise
+                logger.debug(
+                    "Progress callback error document_id=%s stage=%s: %s",
+                    self.ctx.document_id,
+                    stage,
+                    exc,
+                )
 
     def map_nested(self, stage: str, local_pct: int) -> int:
         """Map a 0–100 nested callback into the stage progress band."""
@@ -157,7 +167,14 @@ class IngestPipeline:
         detail: Optional[Dict[str, Any]] = None,
         fatal: bool = True,
     ) -> Any:
+        from app.services.ingest_control import (
+            IngestCancelled,
+            IngestPaused,
+            assert_ingest_allowed,
+        )
+
         lo, hi = STAGE_PROGRESS.get(name, (0, 100))
+        assert_ingest_allowed(self.ctx.document_id)
         self.progress(name, start_pct if start_pct is not None else lo)
         record = StageRecord(name=name, started_at=time.perf_counter())
         logger.info(
@@ -167,10 +184,21 @@ class IngestPipeline:
         )
         try:
             result = fn()
+            assert_ingest_allowed(self.ctx.document_id)
             record.ok = True
             if detail:
                 record.detail.update(detail)
             return result
+        except IngestPaused:
+            record.ok = True
+            record.error = "paused"
+            self.ctx.errors.append(f"{name}: paused")
+            raise
+        except IngestCancelled:
+            record.ok = False
+            record.error = "cancelled"
+            self.ctx.errors.append(f"{name}: cancelled")
+            raise
         except Exception as exc:
             record.ok = False
             record.error = f"{type(exc).__name__}: {exc}"
@@ -187,7 +215,10 @@ class IngestPipeline:
         finally:
             record.ended_at = time.perf_counter()
             self.ctx.stages.append(record)
-            self.progress(name, end_pct if end_pct is not None else hi)
+            try:
+                self.progress(name, end_pct if end_pct is not None else hi)
+            except (IngestCancelled, IngestPaused):
+                pass
             logger.info(
                 "INGEST_STAGE end document_id=%s stage=%s ok=%s elapsed=%ss",
                 self.ctx.document_id,

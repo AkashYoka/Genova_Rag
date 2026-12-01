@@ -17,18 +17,25 @@ import {
   ListTree,
   Loader2,
   MessageSquare,
+  Pause,
+  Play,
   RefreshCw,
   Search,
+  Square,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
-import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Progress } from "@/components/ui/progress";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip";
 import BulkActionBar from "@/components/document/BulkActionBar";
 import ProcessingPipelineStatus from "@/components/document/ProcessingPipelineStatus";
 import type { DocumentLibrary } from "@/hooks/useDocumentLibrary";
@@ -57,9 +64,12 @@ function formatDate(dateStr: string): string {
   }
 }
 
-const FILTER_LABEL: Record<"ready" | "indexing", string> = {
-  ready: "Active documents",
+const FILTER_LABEL: Record<"ready" | "indexing" | "paused" | "failed", string> =
+{
+  ready: "Ready documents",
   indexing: "Documents being indexed",
+  paused: "Paused documents",
+  failed: "Failed or cancelled documents",
 };
 
 interface DocumentsViewProps {
@@ -103,47 +113,144 @@ export default function DocumentsView({
     setSearchQuery("");
   };
 
+  const ingestBusy = library.ingestActionId;
+  const canPause =
+    (status: string) =>
+      status === "processing" || status === "pending" || status === "queued";
+  const canResume =
+    (status: string) => status === "paused" || status === "pausing";
+  const canCancelIngest =
+    (status: string) =>
+      status === "processing" ||
+      status === "pending" ||
+      status === "queued" ||
+      status === "paused" ||
+      status === "pausing";
+  const canRetry =
+    (status: string) => status === "failed" || status === "cancelled";
+
   const rowActions = (doc: DocInfo) => (
     <div className="inline-flex items-center justify-end gap-0.5">
       {!isTrash ? (
         <>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={(e) => {
-              e.stopPropagation();
-              if (doc.status !== "ready") {
-                toast.error("This document is still being indexed.");
-                return;
-              }
-              const params = new URLSearchParams({
-                docId: doc.id,
-                name: doc.original_name,
-              });
-              if (doc.page_count > 0) params.set("pages", String(doc.page_count));
-              window.location.assign(`/documents/explore?${params.toString()}`);
-            }}
-            disabled={doc.status !== "ready"}
-            className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]"
-            title={`Open the structure of ${doc.original_name}`}
-            aria-label={`Open the structure of ${doc.original_name}`}
-          >
-            <ListTree className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenInChat(doc);
-            }}
-            disabled={doc.status !== "ready"}
-            className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]"
-            title={`Start a new chat about ${doc.original_name}`}
-            aria-label={`Start a new chat about ${doc.original_name}`}
-          >
-            <MessageSquare className="h-3.5 w-3.5" />
-          </Button>
+          {canPause(doc.status) ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={(e) => {
+                e.stopPropagation();
+                void library.pauseIngest(doc);
+              }}
+              disabled={ingestBusy === doc.id}
+              className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]"
+              title={`Pause indexing ${doc.original_name}`}
+              aria-label={`Pause indexing ${doc.original_name}`}
+            >
+              {ingestBusy === doc.id ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Pause className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          ) : null}
+          {canResume(doc.status) ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={(e) => {
+                e.stopPropagation();
+                void library.resumeIngest(doc);
+              }}
+              disabled={ingestBusy === doc.id}
+              className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]"
+              title={`Resume indexing ${doc.original_name}`}
+              aria-label={`Resume indexing ${doc.original_name}`}
+            >
+              {ingestBusy === doc.id ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          ) : null}
+          {canCancelIngest(doc.status) ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={(e) => {
+                e.stopPropagation();
+                void library.cancelIngest(doc);
+              }}
+              disabled={ingestBusy === doc.id}
+              className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-destructive)]/10 hover:text-[var(--gd-negative)]"
+              title={`Cancel indexing ${doc.original_name}`}
+              aria-label={`Cancel indexing ${doc.original_name}`}
+            >
+              {ingestBusy === doc.id ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Square className="h-3 w-3 fill-current" />
+              )}
+            </Button>
+          ) : null}
+          {canRetry(doc.status) ? (
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={(e) => {
+                e.stopPropagation();
+                void library.retryIngest(doc);
+              }}
+              disabled={ingestBusy === doc.id}
+              className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]"
+              title={`Retry indexing ${doc.original_name}`}
+              aria-label={`Retry indexing ${doc.original_name}`}
+            >
+              {ingestBusy === doc.id ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+            </Button>
+          ) : null}
+          {doc.status === "ready" ? (
+            <>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const params = new URLSearchParams({
+                    docId: doc.id,
+                    name: doc.original_name,
+                  });
+                  if (doc.page_count > 0)
+                    params.set("pages", String(doc.page_count));
+                  window.location.assign(
+                    `/documents/explore?${params.toString()}`,
+                  );
+                }}
+                className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]"
+                title={`Open the structure of ${doc.original_name}`}
+                aria-label={`Open the structure of ${doc.original_name}`}
+              >
+                <ListTree className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenInChat(doc);
+                }}
+                className="h-7 w-7 text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]"
+                title={`Start a new chat about ${doc.original_name}`}
+                aria-label={`Start a new chat about ${doc.original_name}`}
+              >
+                <MessageSquare className="h-3.5 w-3.5" />
+              </Button>
+            </>
+          ) : null}
           <Button
             variant="ghost"
             size="icon"
@@ -235,7 +342,7 @@ export default function DocumentsView({
 
           {doc.keywords && doc.keywords.length > 0 ? (
             <div className="mt-1 flex flex-wrap items-center gap-1">
-              {doc.keywords.slice(0, 2).map((kw, idx) => (
+              {doc.keywords.slice(0, 4).map((kw, idx) => (
                 <span
                   key={idx}
                   className="inline-block rounded bg-[var(--gd-raised)] px-1.5 py-px text-[10px] leading-4 text-[var(--gd-muted)]"
@@ -243,10 +350,38 @@ export default function DocumentsView({
                   #{kw}
                 </span>
               ))}
-              {doc.keywords.length > 2 ? (
-                <span className="text-[10px] leading-4 text-[var(--gd-faint)]">
-                  +{doc.keywords.length - 2}
-                </span>
+              {doc.keywords.length > 4 ? (
+                <Tooltip>
+                  <TooltipTrigger
+                    type="button"
+                    className="cursor-default rounded px-0.5 text-[10px] leading-4 text-[var(--gd-faint)] outline-none transition-colors hover:text-[var(--gd-muted)]"
+                    aria-label={`${doc.keywords.length - 4} more keywords`}
+                  >
+                    +{doc.keywords.length - 4}
+                  </TooltipTrigger>
+                  <TooltipContent
+                    side="top"
+                    showArrow={false}
+                    className={cn(
+                      "max-w-[240px] flex-col items-start gap-1.5 rounded-lg border border-[var(--gd-border)]",
+                      "bg-[var(--gd-surface)] px-2.5 py-2 text-[var(--gd-text)] shadow-md",
+                    )}
+                  >
+                    <p className="text-[10px] font-medium tracking-wide text-[var(--gd-faint)]">
+                      +{doc.keywords.length - 4} more
+                    </p>
+                    <div className="flex flex-wrap gap-1">
+                      {doc.keywords.slice(4).map((kw, idx) => (
+                        <span
+                          key={idx}
+                          className="inline-block rounded bg-[var(--gd-raised)] px-1.5 py-px text-[10px] leading-4 text-[var(--gd-muted)]"
+                        >
+                          #{kw}
+                        </span>
+                      ))}
+                    </div>
+                  </TooltipContent>
+                </Tooltip>
               ) : null}
             </div>
           ) : null}
@@ -442,6 +577,39 @@ export default function DocumentsView({
           </div>
         ) : null}
 
+        {!isTrash ? (
+          <div
+            className="mt-2 flex shrink-0 flex-wrap items-center gap-1"
+            role="toolbar"
+            aria-label="Filter documents by status"
+          >
+            {(
+              [
+                ["all", "All"],
+                ["ready", "Ready"],
+                ["indexing", "Indexing"],
+                ["paused", "Paused"],
+                ["failed", "Failed"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                onClick={() => setStatusFilter(value)}
+                aria-pressed={statusFilter === value}
+                className={cn(
+                  "h-7 rounded-md px-2 text-[11px] transition-colors",
+                  statusFilter === value
+                    ? "bg-[var(--gd-active)] font-medium text-[var(--gd-text)]"
+                    : "text-[var(--gd-muted)] hover:bg-[var(--gd-raised)] hover:text-[var(--gd-text)]",
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+
         {statusFilter !== "all" && !isTrash ? (
           <div className="mt-2 flex shrink-0 items-center gap-2">
             <span className="inline-flex items-center gap-1.5 rounded-md border border-[var(--gd-border)] bg-[var(--gd-surface)] px-2 py-1 text-[11px] text-[var(--gd-muted)]">
@@ -574,6 +742,48 @@ export default function DocumentsView({
                     Show all documents
                   </Button>
                 </>
+              ) : statusFilter === "paused" ? (
+                <>
+                  <span className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-md bg-[var(--gd-raised)] text-[var(--gd-muted)]">
+                    <Pause className="h-4 w-4" aria-hidden />
+                  </span>
+                  <h2 className="font-display text-base font-medium text-[var(--gd-text)]">
+                    Nothing is paused
+                  </h2>
+                  <p className="mx-auto mt-1 max-w-sm text-sm text-[var(--gd-muted)]">
+                    Documents you pause while indexing appear here until you
+                    resume them.
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setStatusFilter("all")}
+                    className="mt-4 h-8 rounded-md text-xs"
+                  >
+                    Show all documents
+                  </Button>
+                </>
+              ) : statusFilter === "failed" ? (
+                <>
+                  <span className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-md bg-[var(--gd-raised)] text-[var(--gd-muted)]">
+                    <AlertCircle className="h-4 w-4" aria-hidden />
+                  </span>
+                  <h2 className="font-display text-base font-medium text-[var(--gd-text)]">
+                    No failed documents
+                  </h2>
+                  <p className="mx-auto mt-1 max-w-sm text-sm text-[var(--gd-muted)]">
+                    Uploads that fail indexing show up here so you can retry or
+                    remove them.
+                  </p>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setStatusFilter("all")}
+                    className="mt-4 h-8 rounded-md text-xs"
+                  >
+                    Show all documents
+                  </Button>
+                </>
               ) : (
                 <>
                   <span className="mx-auto mb-3 flex h-10 w-10 items-center justify-center rounded-md bg-[var(--gd-raised)] text-[var(--gd-muted)]">
@@ -616,7 +826,7 @@ export default function DocumentsView({
                       />
                     </th>
                     <th scope="col">Name</th>
-                    <th scope="col" className="w-[7rem]">
+                    <th scope="col" className="w-[5.5rem]">
                       Status
                     </th>
                     <th scope="col" className="cell-num hidden w-[5rem] lg:table-cell">
@@ -626,16 +836,13 @@ export default function DocumentsView({
                       Pages
                     </th>
                     <th scope="col" className="cell-num hidden w-[5rem] lg:table-cell">
-                      <span
-                        className="inline-flex items-center gap-1">
-                        Chunks
-                      </span>
+                      Chunks
                     </th>
-                    <th scope="col" className="hidden w-[7.5rem] xl:table-cell">
+                    <th scope="col" className="hidden w-[7rem] xl:table-cell">
                       Uploaded
                     </th>
-                    <th scope="col" className="w-[7rem] pr-3 text-right">
-                      Actions
+                    <th scope="col" className="w-[6.5rem] pr-3 text-right">
+                      <span className="sr-only">Actions</span>
                     </th>
                   </tr>
                 </thead>
@@ -672,6 +879,7 @@ export default function DocumentsView({
                         <td>{nameCell(doc)}</td>
                         <td>
                           <ProcessingPipelineStatus
+                            compact
                             status={doc.status}
                             processingStage={doc.processing_stage}
                             processingProgress={doc.processing_progress}
@@ -736,6 +944,7 @@ export default function DocumentsView({
                           </p>
                         </button>
                         <ProcessingPipelineStatus
+                          compact
                           status={doc.status}
                           processingStage={doc.processing_stage}
                           processingProgress={doc.processing_progress}

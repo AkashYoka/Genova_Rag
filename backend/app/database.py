@@ -342,6 +342,10 @@ def _migrate_schema():
         ("documents", "chunk_strategy", "ALTER TABLE documents ADD COLUMN chunk_strategy VARCHAR(32) DEFAULT 'semantic_llm'"),
         ("documents", "index_version", "ALTER TABLE documents ADD COLUMN index_version VARCHAR(32)"),
         ("documents", "chunking_report", f"ALTER TABLE documents ADD COLUMN chunking_report {text_type}"),
+        ("documents", "celery_task_id", "ALTER TABLE documents ADD COLUMN celery_task_id VARCHAR(255)"),
+        ("documents", "cancel_requested", "ALTER TABLE documents ADD COLUMN cancel_requested BOOLEAN DEFAULT 0 NOT NULL"),
+        ("documents", "pause_requested", "ALTER TABLE documents ADD COLUMN pause_requested BOOLEAN DEFAULT 0 NOT NULL"),
+        ("documents", "ingest_checkpoint", f"ALTER TABLE documents ADD COLUMN ingest_checkpoint {text_type}"),
     ]
     for table, column, ddl in docs_migrations:
         if column not in existing_docs_columns:

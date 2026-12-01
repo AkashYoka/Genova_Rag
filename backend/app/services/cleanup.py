@@ -28,6 +28,18 @@ def _hard_delete_document(db, doc):
     user_id = doc.user_id
     name = doc.original_name
 
+    # Stop any still-running ingest before tearing down storage / vectors.
+    try:
+        from app.services.ingest_control import request_cancel
+
+        request_cancel(doc, reason="permanent_delete", revoke=True)
+    except Exception as e:
+        logger.warning(
+            "Cleanup: could not cancel ingest for %s before hard delete: %s",
+            doc_id,
+            e,
+        )
+
     try:
         from app.rag.vectordb.vectorstore import delete_document_chunks
         delete_document_chunks(document_id=doc_id, user_id=user_id)
@@ -105,6 +117,7 @@ def cleanup_stale_documents():
             )
             if not batch:
                 break
+            freed_users: set[str] = set()
             for doc in batch:
                 logger.warning(
                     "Recovering stale document %s (stuck at '%s' since %s)",
@@ -117,6 +130,15 @@ def cleanup_stale_documents():
                 doc.error_message = f"Processing timed out after {timeout_minutes} minutes"
                 doc.last_error_traceback = "Timed out: no progress update received within the configured timeout window."
                 logger.info("Marked stale document %s as failed", doc.id)
+                freed_users.add(str(doc.user_id))
+            db.commit()
+            try:
+                from app.services.ingest_scheduler import schedule_next_for_user
+
+                for uid in freed_users:
+                    schedule_next_for_user(uid)
+            except Exception as exc:
+                logger.warning("Stale cleanup could not promote queued ingest: %s", exc)
             offset += _CLEANUP_BATCH_SIZE
 
 

@@ -5,6 +5,7 @@ Background ingestion via Celery workers.
 import os
 import sys
 import uuid
+import json
 import logging
 import asyncio
 import concurrent.futures
@@ -42,8 +43,6 @@ from app.schemas import (
 )
 from app.auth import get_current_user
 from app.config import get_settings
-from app.tasks import process_document
-from app.services.document_ingestion import ingest_document
 from app.services.layout_parser import AdvancedPDFParser
 from app.services import s3_storage
 
@@ -129,43 +128,35 @@ def _queue_ingest(
     original_name: str,
     user_id: str,
     background_tasks: Optional[BackgroundTasks],
+    db: Optional[Session] = None,
 ) -> str:
-    """Queue ingestion via Celery, with an in-process fallback."""
-    from app.celery_app import celery_app as _celery
+    """Queue ingestion with a per-user concurrency cap.
 
-    use_local_bg = (
-        bool(getattr(_celery.conf, "task_always_eager", False))
-        and background_tasks is not None
-    )
-    if use_local_bg:
-        background_tasks.add_task(
-            ingest_document,
-            document_id=document_id,
-            filepath=filepath,
-            original_name=original_name,
-            user_id=user_id,
-        )
-        return f"local_{uuid.uuid4().hex}"
+    When the user already has ``INGEST_MAX_ACTIVE_PER_USER`` documents
+    processing, the new document stays ``pending`` / ``queued`` until a slot
+    frees (see ``schedule_next_for_user``).
+    """
+    from app.database import SessionLocal
+    from app.services.ingest_scheduler import enqueue_or_wait
 
+    owns_session = db is None
+    session = db or SessionLocal()
     try:
-        task = process_document.delay(
-            document_id=document_id,
+        doc = session.query(Document).filter(Document.id == document_id).first()
+        if not doc:
+            logger.error("Cannot queue ingest; document %s missing", document_id)
+            return f"missing_{uuid.uuid4().hex}"
+        return enqueue_or_wait(
+            db=session,
+            doc=doc,
             filepath=filepath,
             original_name=original_name,
-            user_id=user_id,
+            user_id=str(user_id),
+            background_tasks=background_tasks,
         )
-        return task.id
-    except Exception as e:
-        logger.warning("Celery queue failed, falling back to background task: %s", e)
-        if background_tasks:
-            background_tasks.add_task(
-                ingest_document,
-                document_id=document_id,
-                filepath=filepath,
-                original_name=original_name,
-                user_id=user_id,
-            )
-        return f"local_{uuid.uuid4().hex}"
+    finally:
+        if owns_session:
+            session.close()
 
 
 ALLOWED_MIME_TYPES = settings.ALLOWED_MIME_TYPES
@@ -700,10 +691,35 @@ def restore_document(document_id: str, user: User = Depends(get_current_user), d
 
     doc.is_deleted = False
     doc.deleted_at = None
+
+    # If trash interrupted an incomplete ingest, clear cancel and requeue.
+    # Ready docs keep vectors — only clear the trash-time cancel flag.
+    requeue = False
+    if (doc.status or "") == "ready":
+        doc.cancel_requested = False
+        doc.pause_requested = False
+    elif (doc.status or "") in ("cancelled", "failed", "processing", "pausing") or bool(
+        getattr(doc, "cancel_requested", False)
+    ):
+        from app.services.ingest_control import clear_cancel_for_requeue
+
+        clear_cancel_for_requeue(doc)
+        doc.status = "pending"
+        doc.processing_stage = "queued"
+        requeue = True
+
     db.commit()
     db.refresh(doc)
-    
-    return DocumentResponse.model_validate(doc)
+
+    task_id = None
+    if requeue:
+        task_id = _queue_ingest_for_document(doc, user.id, None)
+        db.refresh(doc)
+
+    response = DocumentResponse.model_validate(doc)
+    if task_id:
+        response = response.model_copy(update={"task_id": task_id})
+    return response
 
 
 @router.delete("/trash", status_code=status.HTTP_200_OK)
@@ -1047,6 +1063,15 @@ def delete_document(
     doc.is_deleted = True
     doc.deleted_at = datetime.now(timezone.utc)
 
+    # Stop in-flight / queued ingestion immediately (cooperative + Celery revoke).
+    from app.services.ingest_control import request_cancel
+    from app.services.ingest_scheduler import schedule_next_for_user
+
+    request_cancel(doc, reason="trashed", revoke=True)
+    # Promote another waiting upload for this user after trash frees a slot.
+    # (Committed below with the soft-delete flags.)
+    _promote_user_id = str(user.id)
+
     # Source-linked documents (Dropbox) remember the user's deletion intent so
     # autosync never re-imports them. Google Drive documents keep their existing
     # soft-delete behaviour untouched.
@@ -1074,6 +1099,7 @@ def delete_document(
                 )
             )
     db.commit()
+    schedule_next_for_user(_promote_user_id)
 
     return {"message": f"Document '{original_name}' deleted successfully"}
 
@@ -1139,6 +1165,9 @@ def update_chunk_settings(
     db.commit()
     db.refresh(doc)
 
+    from app.services.ingest_control import clear_cancel_for_requeue
+
+    clear_cancel_for_requeue(doc)
     # Reset document status, chunk/page counts, summary to trigger re-ingestion with new chunk settings.
     doc.status = "pending"
     doc.chunk_count = 0
@@ -1187,9 +1216,12 @@ def retry_document_processing(
     if not doc:
         raise NotFoundException("Document")
 
-    if doc.status != "failed":
-        raise ValidationException("Only failed documents can be retried")
+    if doc.status not in ("failed", "cancelled"):
+        raise ValidationException("Only failed or cancelled documents can be retried")
 
+    from app.services.ingest_control import clear_cancel_for_requeue, empty_checkpoint
+
+    clear_cancel_for_requeue(doc)
     doc.status = "pending"
     doc.processing_progress = 0
     doc.processing_stage = "queued"
@@ -1198,34 +1230,132 @@ def retry_document_processing(
     doc.completed_at = None
     doc.chunk_count = 0
     doc.page_count = 0
+    doc.ingest_checkpoint = json.dumps(empty_checkpoint())
     db.commit()
 
-    # Re-queue ingestion from S3 (or legacy local file if still present).
-    filepath = os.path.join(settings.UPLOAD_DIR, user.id, doc.filename)
+    task_id = _queue_ingest_for_document(doc, user.id, background_tasks)
+    return _deserialize_doc(doc).model_copy(update={"task_id": task_id})
+
+
+def _queue_ingest_for_document(
+    doc: Document,
+    user_id: str,
+    background_tasks: Optional[BackgroundTasks],
+) -> str:
+    """Resolve local/S3 path and enqueue ingest for an existing document row."""
+    filepath = os.path.join(settings.UPLOAD_DIR, str(user_id), doc.filename)
     if os.path.exists(filepath) and not getattr(doc, "s3_key", None):
         try:
-            s3_key = _mirror_document_to_s3(user.id, doc.filename, filepath)
+            s3_key = _mirror_document_to_s3(str(user_id), doc.filename, filepath)
             if s3_key:
                 doc.s3_key = s3_key
                 doc.storage_backend = "s3"
-                db.commit()
-                # Prefer S3 going forward — remove the local working copy.
                 Path(filepath).unlink(missing_ok=True)
                 filepath = ""
         except ExternalServiceException:
             logger.warning(
-                "Retry could not promote local file to S3 for %s; using local path",
+                "Could not promote local file to S3 for %s; using local path",
                 doc.id,
             )
     else:
         filepath = "" if getattr(doc, "s3_key", None) else filepath
 
-    task_id = _queue_ingest(
+    return _queue_ingest(
         document_id=doc.id,
         filepath=filepath,
         original_name=doc.original_name,
-        user_id=user.id,
+        user_id=str(user_id),
         background_tasks=background_tasks,
     )
 
+
+@router.post("/{document_id}/pause", response_model=DocumentResponse)
+def pause_document_processing(
+    document_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Request a cooperative pause of an active ingestion job."""
+    doc = db.query(Document).filter(
+        Document.id == document_id,
+        Document.user_id == user.id,
+        Document.is_deleted.is_(False),
+    ).first()
+    if not doc:
+        raise NotFoundException("Document")
+
+    from app.services.ingest_control import request_pause
+
+    try:
+        request_pause(doc)
+    except ValueError as exc:
+        raise ValidationException(str(exc)) from exc
+
+    db.commit()
+    db.refresh(doc)
+    return _deserialize_doc(doc)
+
+
+@router.post("/{document_id}/resume", response_model=DocumentResponse)
+def resume_document_processing(
+    document_id: str,
+    background_tasks: BackgroundTasks = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Resume a paused ingestion job from its last checkpoint."""
+    doc = db.query(Document).filter(
+        Document.id == document_id,
+        Document.user_id == user.id,
+        Document.is_deleted.is_(False),
+    ).first()
+    if not doc:
+        raise NotFoundException("Document")
+
+    if (doc.status or "") not in ("paused", "pausing"):
+        raise ValidationException("Only paused documents can be resumed")
+
+    from app.services.ingest_control import clear_pause_for_resume
+
+    clear_pause_for_resume(doc)
+    db.commit()
+
+    task_id = _queue_ingest_for_document(doc, user.id, background_tasks)
+    db.refresh(doc)
     return _deserialize_doc(doc).model_copy(update={"task_id": task_id})
+
+
+@router.post("/{document_id}/cancel", response_model=DocumentResponse)
+def cancel_document_processing(
+    document_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Cancel an active or paused ingestion job (document stays in Active list)."""
+    doc = db.query(Document).filter(
+        Document.id == document_id,
+        Document.user_id == user.id,
+        Document.is_deleted.is_(False),
+    ).first()
+    if not doc:
+        raise NotFoundException("Document")
+
+    if (doc.status or "") not in (
+        "pending",
+        "processing",
+        "pausing",
+        "paused",
+        "queued",
+    ):
+        raise ValidationException(
+            "Only queued, processing, or paused documents can be cancelled"
+        )
+
+    from app.services.ingest_control import request_cancel
+    from app.services.ingest_scheduler import schedule_next_for_user
+
+    request_cancel(doc, reason="user_cancelled", revoke=True)
+    db.commit()
+    db.refresh(doc)
+    schedule_next_for_user(str(user.id))
+    return _deserialize_doc(doc)

@@ -20,9 +20,15 @@ import {
 } from "@/lib/api";
 import type { DocInfo, DocumentListApiResponse } from "@/types/document";
 import { normalizeDocInfo } from "@/types/document";
+import { confirmDialog } from "@/components/ui/app-confirm-dialog";
 
 export type DocTab = "active" | "trash";
-export type DocStatusFilter = "all" | "ready" | "indexing";
+export type DocStatusFilter =
+  | "all"
+  | "ready"
+  | "indexing"
+  | "paused"
+  | "failed";
 
 const ACCEPTED_FILE_TYPES = {
   "application/pdf": [".pdf"],
@@ -42,10 +48,22 @@ function matchesSearch(doc: DocInfo, query: string): boolean {
   );
 }
 
+function isIndexingStatus(status: string): boolean {
+  return (
+    status === "pending" ||
+    status === "processing" ||
+    status === "pausing" ||
+    status === "queued"
+  );
+}
+
 function matchesStatus(doc: DocInfo, filter: DocStatusFilter): boolean {
   if (filter === "ready") return doc.status === "ready";
-  if (filter === "indexing")
-    return doc.status === "pending" || doc.status === "processing";
+  if (filter === "indexing") return isIndexingStatus(doc.status);
+  if (filter === "paused")
+    return doc.status === "paused" || doc.status === "pausing";
+  if (filter === "failed")
+    return doc.status === "failed" || doc.status === "cancelled";
   return true;
 }
 
@@ -90,6 +108,11 @@ export interface DocumentLibrary {
   restoreSelected: () => Promise<void>;
   deleteSelectedForever: () => Promise<void>;
   emptyTrash: () => Promise<void>;
+  pauseIngest: (doc: DocInfo) => Promise<void>;
+  resumeIngest: (doc: DocInfo) => Promise<void>;
+  cancelIngest: (doc: DocInfo) => Promise<void>;
+  retryIngest: (doc: DocInfo) => Promise<void>;
+  ingestActionId: string | null;
 }
 
 export function useDocumentLibrary(): DocumentLibrary {
@@ -118,6 +141,7 @@ export function useDocumentLibrary(): DocumentLibrary {
   const [singlePermanentDeletingId, setSinglePermanentDeletingId] = useState<
     string | null
   >(null);
+  const [ingestActionId, setIngestActionId] = useState<string | null>(null);
 
 
   const [uploading, setUploading] = useState(false);
@@ -218,9 +242,7 @@ export function useDocumentLibrary(): DocumentLibrary {
 
   // Keep indexing progress live while anything is being prepared.
   useEffect(() => {
-    const hasPending = documents.some(
-      (d) => d.status === "pending" || d.status === "processing",
-    );
+    const hasPending = documents.some((d) => isIndexingStatus(d.status));
     if (!hasPending) return;
     const interval = setInterval(() => {
       void loadDocuments({ silent: true });
@@ -279,9 +301,7 @@ export function useDocumentLibrary(): DocumentLibrary {
     () => ({
       active: documents.length,
       ready: documents.filter((d) => d.status === "ready").length,
-      indexing: documents.filter(
-        (d) => d.status === "pending" || d.status === "processing",
-      ).length,
+      indexing: documents.filter((d) => isIndexingStatus(d.status)).length,
       trash: trashDocuments.length,
     }),
     [documents, trashDocuments],
@@ -356,7 +376,13 @@ export function useDocumentLibrary(): DocumentLibrary {
 
   const deleteDocument = useCallback(
     async (doc: DocInfo) => {
-      if (!window.confirm("Move this document to trash?")) return;
+      const ok = await confirmDialog({
+        title: "Move to trash?",
+        description: `"${doc.original_name}" will be moved to trash. You can restore it later.`,
+        confirmLabel: "Move to trash",
+        destructive: true,
+      });
+      if (!ok) return;
       setSingleDeletingId(doc.id);
       try {
         await api.delete(`/api/v1/documents/${doc.id}`);
@@ -395,13 +421,13 @@ export function useDocumentLibrary(): DocumentLibrary {
 
   const deleteDocumentForever = useCallback(
     async (doc: DocInfo) => {
-      if (
-        !window.confirm(
-          `Permanently delete "${doc.original_name}"? This action cannot be undone.`,
-        )
-      ) {
-        return;
-      }
+      const ok = await confirmDialog({
+        title: "Delete permanently?",
+        description: `"${doc.original_name}" will be permanently deleted. This cannot be undone.`,
+        confirmLabel: "Delete forever",
+        destructive: true,
+      });
+      if (!ok) return;
       setSinglePermanentDeletingId(doc.id);
       try {
         await api.delete(`/api/v1/documents/${doc.id}/permanent`);
@@ -426,13 +452,14 @@ export function useDocumentLibrary(): DocumentLibrary {
 
   const deleteSelected = useCallback(async () => {
     if (selectedIds.size === 0) return;
-    if (
-      !window.confirm(
-        `Move ${selectedIds.size} document${selectedIds.size > 1 ? "s" : ""} to trash?`,
-      )
-    ) {
-      return;
-    }
+    const count = selectedIds.size;
+    const ok = await confirmDialog({
+      title: "Move to trash?",
+      description: `Move ${count} document${count > 1 ? "s" : ""} to trash? You can restore them later.`,
+      confirmLabel: "Move to trash",
+      destructive: true,
+    });
+    if (!ok) return;
     setBulkDeleting(true);
     const results = await Promise.allSettled(
       Array.from(selectedIds).map((id) => api.delete(`/api/v1/documents/${id}`)),
@@ -483,13 +510,14 @@ export function useDocumentLibrary(): DocumentLibrary {
 
   const deleteSelectedForever = useCallback(async () => {
     if (selectedIds.size === 0) return;
-    if (
-      !window.confirm(
-        `Permanently delete ${selectedIds.size} document${selectedIds.size > 1 ? "s" : ""}? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+    const count = selectedIds.size;
+    const ok = await confirmDialog({
+      title: "Delete permanently?",
+      description: `Permanently delete ${count} document${count > 1 ? "s" : ""}? This cannot be undone.`,
+      confirmLabel: "Delete forever",
+      destructive: true,
+    });
+    if (!ok) return;
     setBulkDeleting(true);
     const results = await Promise.allSettled(
       Array.from(selectedIds).map((id) =>
@@ -516,13 +544,14 @@ export function useDocumentLibrary(): DocumentLibrary {
 
   const emptyTrash = useCallback(async () => {
     if (trashDocuments.length === 0) return;
-    if (
-      !window.confirm(
-        `Empty trash and permanently delete all ${trashDocuments.length} document${trashDocuments.length > 1 ? "s" : ""}? This cannot be undone.`,
-      )
-    ) {
-      return;
-    }
+    const count = trashDocuments.length;
+    const ok = await confirmDialog({
+      title: "Empty trash?",
+      description: `Permanently delete all ${count} document${count > 1 ? "s" : ""} in trash? This cannot be undone.`,
+      confirmLabel: "Empty trash",
+      destructive: true,
+    });
+    if (!ok) return;
     setEmptyingTrash(true);
     try {
       const res = await api.delete<{ message?: string; deleted?: number }>(
@@ -540,6 +569,70 @@ export function useDocumentLibrary(): DocumentLibrary {
       setEmptyingTrash(false);
     }
   }, [trashDocuments.length, clearSelection, loadDocuments, loadTrash]);
+
+  const pauseIngest = useCallback(
+    async (doc: DocInfo) => {
+      setIngestActionId(doc.id);
+      try {
+        await api.pauseDocumentIngest(doc.id);
+        toast.success(`Pausing '${doc.original_name}'…`);
+        await loadDocuments({ silent: true });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to pause");
+      } finally {
+        setIngestActionId(null);
+      }
+    },
+    [loadDocuments],
+  );
+
+  const resumeIngest = useCallback(
+    async (doc: DocInfo) => {
+      setIngestActionId(doc.id);
+      try {
+        await api.resumeDocumentIngest(doc.id);
+        toast.success(`Resuming '${doc.original_name}'…`);
+        await loadDocuments({ silent: true });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to resume");
+      } finally {
+        setIngestActionId(null);
+      }
+    },
+    [loadDocuments],
+  );
+
+  const cancelIngest = useCallback(
+    async (doc: DocInfo) => {
+      setIngestActionId(doc.id);
+      try {
+        await api.cancelDocumentIngest(doc.id);
+        toast.success(`Cancelled '${doc.original_name}'`);
+        await loadDocuments({ silent: true });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to cancel");
+      } finally {
+        setIngestActionId(null);
+      }
+    },
+    [loadDocuments],
+  );
+
+  const retryIngest = useCallback(
+    async (doc: DocInfo) => {
+      setIngestActionId(doc.id);
+      try {
+        await api.retryDocumentIngest(doc.id);
+        toast.success(`Retrying '${doc.original_name}'…`);
+        await loadDocuments({ silent: true });
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to retry");
+      } finally {
+        setIngestActionId(null);
+      }
+    },
+    [loadDocuments],
+  );
 
   return {
     documents,
@@ -581,5 +674,10 @@ export function useDocumentLibrary(): DocumentLibrary {
     restoreSelected,
     deleteSelectedForever,
     emptyTrash,
+    pauseIngest,
+    resumeIngest,
+    cancelIngest,
+    retryIngest,
+    ingestActionId,
   };
 }
