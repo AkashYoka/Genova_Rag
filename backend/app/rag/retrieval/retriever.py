@@ -1254,13 +1254,22 @@ def retrieve(
         pool: List[Dict[str, Any]] = []
         for search_query in search_queries:
             query_vector = embed_query(search_query)
-            vector_results = query_chunks(
-                query_embedding=query_vector,
-                user_id=user_id,
-                document_id=document_id,
-                document_ids=document_ids,
-                top_k=stage1_top_k,
-            )
+            try:
+                vector_results = query_chunks(
+                    query_embedding=query_vector,
+                    user_id=user_id,
+                    document_id=document_id,
+                    document_ids=document_ids,
+                    top_k=stage1_top_k,
+                )
+            except Exception as exc:
+                # Chroma SQLite/HNSW faults after concurrent ingest should not
+                # abort the whole ask — degrade to BM25 / empty vector hits.
+                logger.warning(
+                    "Vector retrieval failed, continuing without dense hits: %s",
+                    exc,
+                )
+                vector_results = []
             if settings.USE_HYBRID_SEARCH:
                 try:
                     from app.rag.retrieval.bm25 import query_bm25
@@ -1277,6 +1286,8 @@ def retrieve(
                         "BM25 retrieval failed, using vector-only: %s", exc
                     )
                     bm25_results = []
+                if not vector_results and not bm25_results:
+                    continue
                 merged = rrf_merge(
                     vector_results=vector_results,
                     bm25_results=bm25_results,

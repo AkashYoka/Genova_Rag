@@ -30,6 +30,11 @@ _chroma_client = None
 # against PersistentClient frequently surfaces:
 #   sqlite3.InternalError: Error executing plan: Internal error: Error finding id
 _chroma_lock = threading.RLock()
+# When Celery (or another process) writes vectors, this process's in-memory
+# HNSW/SQLite plan goes stale. A generation stamp on disk lets readers reopen
+# before the next query instead of waiting to hit "Error finding id".
+_client_opened_generation: int = 0
+_CHROMA_GENERATION_FILE = ".chroma_generation"
 _CHROMA_TRANSIENT_MARKERS = (
     "error finding id",
     "database is locked",
@@ -38,6 +43,7 @@ _CHROMA_TRANSIENT_MARKERS = (
 )
 _CHROMA_MAX_ATTEMPTS = 5
 _CHROMA_RETRY_BASE_SEC = 0.05
+_CHROMA_FINDING_ID_RETRY_BASE_SEC = 0.2
 
 # ILLUSTRATIVE ids used only in comments (from a prior UI test session shape;
 # not read from the DB by this documentation).
@@ -55,6 +61,37 @@ def _is_chroma_transient_error(exc: BaseException) -> bool:
         return True
     name = type(exc).__name__.lower()
     return name in {"internalerror", "operationalerror"} and "sqlite" in msg
+
+
+def _generation_path() -> str:
+    return os.path.join(settings.CHROMA_PERSIST_DIR, _CHROMA_GENERATION_FILE)
+
+
+def _read_chroma_generation() -> int:
+    path = _generation_path()
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return int((handle.read() or "0").strip() or "0")
+    except Exception:
+        return 0
+
+
+def bump_chroma_generation(*, reason: str = "") -> int:
+    """Advance the on-disk generation so other processes reopen PersistentClient."""
+    os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
+    path = _generation_path()
+    with _chroma_lock:
+        next_gen = _read_chroma_generation() + 1
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(str(next_gen))
+        os.replace(tmp_path, path)
+        logger.info(
+            "Bumped Chroma generation to %s%s",
+            next_gen,
+            f" ({reason})" if reason else "",
+        )
+        return next_gen
 
 
 def _harden_chroma_sqlite(persist_dir: str) -> None:
@@ -107,7 +144,7 @@ def reset_chroma_client(*, reason: str = "") -> None:
     plan that surfaces as ``Error finding id``. A fresh client from another
     process can query successfully while this process's handle is poisoned.
     """
-    global _chroma_client
+    global _chroma_client, _client_opened_generation
     with _chroma_lock:
         if _chroma_client is not None:
             logger.warning(
@@ -115,6 +152,7 @@ def reset_chroma_client(*, reason: str = "") -> None:
                 f" ({reason})" if reason else "",
             )
         _chroma_client = None
+        _client_opened_generation = -1
 
 
 def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
@@ -129,9 +167,12 @@ def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
             if attempt >= _CHROMA_MAX_ATTEMPTS or not _is_chroma_transient_error(exc):
                 raise
             # Stale in-process handle after concurrent ingest: reopen client.
-            if "error finding id" in str(exc).lower():
+            msg = str(exc).lower()
+            if "error finding id" in msg:
                 reset_chroma_client(reason=f"{operation_name} attempt {attempt}")
-            delay = _CHROMA_RETRY_BASE_SEC * (2 ** (attempt - 1))
+                delay = _CHROMA_FINDING_ID_RETRY_BASE_SEC * (2 ** (attempt - 1))
+            else:
+                delay = _CHROMA_RETRY_BASE_SEC * (2 ** (attempt - 1))
             logger.warning(
                 "Chroma %s failed (attempt %s/%s): %s — retrying in %.2fs",
                 operation_name,
@@ -158,10 +199,28 @@ def get_chroma_client():
 
     Next: get_or_create_collection / get_collection in store/query/delete.
     """
-    global _chroma_client
+    global _chroma_client, _client_opened_generation
+
+    disk_generation = _read_chroma_generation()
+    if (
+        _chroma_client is not None
+        and _client_opened_generation >= 0
+        and disk_generation != _client_opened_generation
+    ):
+        reset_chroma_client(
+            reason=f"generation {_client_opened_generation} -> {disk_generation}"
+        )
 
     if _chroma_client is None:
         with _chroma_lock:
+            disk_generation = _read_chroma_generation()
+            if (
+                _chroma_client is not None
+                and _client_opened_generation >= 0
+                and disk_generation != _client_opened_generation
+            ):
+                _chroma_client = None
+                _client_opened_generation = -1
             if _chroma_client is None:
                 import chromadb
                 from chromadb.config import Settings as ChromaSettings
@@ -173,6 +232,7 @@ def get_chroma_client():
                     path=settings.CHROMA_PERSIST_DIR,
                     settings=ChromaSettings(anonymized_telemetry=False),
                 )
+                _client_opened_generation = disk_generation
                 logger.info(f"ChromaDB initialized at {settings.CHROMA_PERSIST_DIR}")
 
     return _chroma_client
@@ -374,6 +434,11 @@ def store_chunks(
     except Exception as e:
         logger.error(f"Could not build BM25 index: {e}")
 
+    # Force this process + sibling API/Celery processes to reopen PersistentClient
+    # so ask-time queries do not hit a stale HNSW plan ("Error finding id").
+    bump_chroma_generation(reason=f"store_chunks:{document_id}")
+    reset_chroma_client(reason=f"after store_chunks:{document_id}")
+
     logger.info(
         "Stored %s chunks for document %s (resumed_from_batch=%s)",
         len(texts),
@@ -461,8 +526,19 @@ def query_chunks(
     try:
         results = _chroma_retry("collection.query", _query)
     except Exception as exc:
-        if "not found" in str(exc).lower():
+        msg = str(exc).lower()
+        if "not found" in msg:
             logger.warning(f"Collection {collection_name} not found")
+            return []
+        # Soft-fail so hybrid retrieve can continue with BM25 instead of
+        # surfacing "Error finding id" as a hard chat error.
+        if _is_chroma_transient_error(exc):
+            logger.error(
+                "Chroma query exhausted retries for %s: %s — returning []",
+                collection_name,
+                exc,
+            )
+            reset_chroma_client(reason="query_chunks soft-fail")
             return []
         raise
 
@@ -641,6 +717,8 @@ def delete_document_chunks(document_id: str, user_id: str):
         deleted = _chroma_retry("collection.delete", _delete_doc_vectors)
         if deleted:
             logger.info(f"Deleted {deleted} chunks for document {document_id}")
+            bump_chroma_generation(reason=f"delete_chunks:{document_id}")
+            reset_chroma_client(reason=f"after delete_chunks:{document_id}")
     except Exception as e:
         logger.warning(f"Error deleting chunks: {e}")
 
