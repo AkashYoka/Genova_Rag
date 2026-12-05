@@ -487,6 +487,7 @@ def record_retrieval(
         if name and str(name) not in doc_names:
             doc_names.append(str(name))
     selected = selected_chunk_ids or list(chunk_ids)
+    meta = dict(metadata or {})
     ctx.retrievals.append(
         _RetrievalRecord(
             sequence=ctx._seq_retrieval,
@@ -499,13 +500,36 @@ def record_retrieval(
             filters=filters,
             rejected=rejected,
             selected_chunk_ids=[str(x) for x in selected],
-            metadata=dict(metadata or {}),
+            metadata=meta,
             result_count=len(slim),
             duration_ms=duration_ms,
             step_temp_id=_active_step_temp_id(ctx),
         )
     )
     ctx.retrieved_chunk_count = len(slim)
+    # Promote ranking / reranker stats to the trace for admin "At a glance".
+    if "ndcg_at_10" in meta:
+        ctx.metadata["ndcg_at_10"] = meta.get("ndcg_at_10")
+        if meta.get("ndcg_at_10_definition"):
+            ctx.metadata["ndcg_at_10_definition"] = meta.get("ndcg_at_10_definition")
+        if meta.get("ndcg_at_10_note"):
+            ctx.metadata["ndcg_at_10_note"] = meta.get("ndcg_at_10_note")
+    if "rerank_enabled" in meta:
+        ctx.metadata["rerank_enabled"] = bool(meta.get("rerank_enabled"))
+    if isinstance(meta.get("reranker"), dict):
+        ctx.metadata["reranker"] = meta["reranker"]
+        # Flatten a few high-signal fields for list/summary consumers.
+        rr = meta["reranker"]
+        if "latency_ms" in rr:
+            ctx.metadata["rerank_latency_ms"] = rr.get("latency_ms")
+        if "model" in rr:
+            ctx.metadata["reranker_model"] = rr.get("model")
+        if "candidates_in" in rr:
+            ctx.metadata["rerank_candidates_in"] = rr.get("candidates_in")
+        if "results_out" in rr:
+            ctx.metadata["rerank_results_out"] = rr.get("results_out")
+        if "ndcg_at_10" in rr and "ndcg_at_10" not in ctx.metadata:
+            ctx.metadata["ndcg_at_10"] = rr.get("ndcg_at_10")
 
 
 def record_llm_call(

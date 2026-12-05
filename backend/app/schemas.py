@@ -504,6 +504,11 @@ class ChatRequest(BaseModel):
     top_k: int = Field(default=5, ge=1, le=20)
     # Optional per-request override: ollama | bedrock | huggingface (default = server LLM_PROVIDER)
     llm_provider: Optional[str] = Field(default=None, max_length=32)
+    # Optional chunk-level metadata filters (whitelist-validated in retrieval).
+    # Supported keys: chunk_type, page/page_number, page_start, page_end,
+    # section, section_id, parent_section_id, table_id, document_id(s).
+    # Cannot override ownership — routes intersect with authorized docs.
+    filters: Optional[Dict[str, Any]] = None
 
     @field_validator("question")
     @classmethod

@@ -6,7 +6,7 @@ Verified settings (config.py):
   TOP_K_RERANK = 8
   USE_HYBRID_SEARCH = True
   RRF_K = 60
-  RERANKER_ENABLED = False  (default → sort+slice, no BGE)
+  RERANKER_ENABLED = True   (default → Bedrock Cohere Rerank 3.5; False → sort+slice)
 
 Caller: ``agent._generate_answer_direct`` / ``_generate_answer_stream_direct``
   retrieve(query=question, user_id=..., document_id=..., top_k=TOP_K_RERANK or None)
@@ -18,6 +18,7 @@ Common example question:
 import json
 import logging
 import re
+import time
 from typing import List, Dict, Any, Optional, Sequence, Set, Tuple
 
 from app.config import get_settings
@@ -1087,6 +1088,7 @@ def _expand_adjacent_chunks(
         "top_k_rerank": settings.TOP_K_RERANK,
         "hybrid_search": settings.USE_HYBRID_SEARCH,
         "rrf_k": settings.RRF_K,
+        "hyde_enabled": getattr(settings, "HYDE_ENABLED", False),
     },
 )
 def retrieve(
@@ -1095,63 +1097,53 @@ def retrieve(
     document_id: Optional[str] = None,
     document_ids: Optional[List[str]] = None,
     top_k: Optional[int] = None,
+    filters: Optional[Any] = None,
+    authorized_document_ids: Optional[List[str]] = None,
+    infer_filters: bool = True,
 ) -> List[Dict[str, Any]]:
     """Full ask-time retrieval for one question.
 
-    Exact default call from agent (Ollama direct)
-    ---------------------------------------------
-    retrieve(
-      query=_EX_Q,
-      user_id=_EX_USER,
-      document_id=_EX_DOC,
-      document_ids=None,
-      top_k=settings.TOP_K_RERANK,  # final slice only; stage-1 width is TOP_K_RETRIEVAL
-    )
-    Note: agent passes ``top_k or settings.TOP_K_RERANK`` as the *final* count.
-    Stage-1 Chroma/BM25 always uses ``TOP_K_RETRIEVAL`` (20) so table chunks
-    can enter the candidate pool before table boost + final slice.
-
-    Stage 1 per search_query in transform_query(query):
-      query_vector = embed_query(search_query)
-      vector_results = query_chunks(..., top_k=TOP_K_RETRIEVAL)
-      if USE_HYBRID_SEARCH:
-        bm25_results = query_bm25(...)  # except → [] + warning
-        merged = rrf_merge(..., k=RRF_K); score = pop rrf_score
-      else: use vector_results only
-
-    Stage 2:
-      candidates = _merge_candidates(all_candidates)
-      reranker = get_reranker()
-      if reranker: rerank(query=ORIGINAL query, ..., top_k=TOP_K_RERANK)
-      else: sort by score; [:TOP_K_RERANK]
-
-    Confidence (exact):
-      max_score = max(rerank_score or score); floor 0.001
-      confidence = round((raw/max_score)*100, 1)
-      if rerank_score present → score=round(rerank_score,4); del rerank_score
-
-    Exact OUT shape (≤8 items; contents ILLUSTRATIVE)
-    -------------------------------------------------
-    [{
-      "id": "..._42",
-      "text": "... every 4 weeks ...",
-      "filename": "document.pdf",
-      "document_id": "...",
-      "page": 9,
-      "score": 0.0323,       # RRF or rerank
-      "confidence": 100.0,   # best chunk
-      ...
-    }, ...]
-
-    Fallbacks summary:
-      rewrite fail → original only
-      BM25 fail → vector-only merge for that variant
-      USE_HYBRID_SEARCH False → vector only
-      RERANKER_ENABLED False → sort+slice
-      no candidates → []
-
-    Next: agent._sources_from_chunks / _format_context.
+    Optional ``filters`` (dict or MetadataFilter) adds chunk-level eligibility
+    (page, section, chunk_type, table_id, …) on top of document scope.
+    ``authorized_document_ids`` is the mandatory security intersection.
+    Query-aware inference runs when ``infer_filters`` is True and does not
+    override explicit fields.
     """
+    from app.rag.retrieval.metadata_filters import (
+        MetadataFilter,
+        resolve_filters,
+        to_legacy_document_args,
+    )
+
+    resolved = resolve_filters(
+        document_id=document_id,
+        document_ids=document_ids,
+        explicit=filters,
+        query=query,
+        authorized_document_ids=authorized_document_ids,
+        infer=infer_filters,
+    )
+    if resolved.notes:
+        logger.info(
+            "Metadata filters source=%s notes=%s docs=%s page=%s section=%s "
+            "chunk_types=%s table_id=%s",
+            resolved.source,
+            resolved.notes,
+            resolved.document_ids,
+            resolved.page,
+            resolved.section,
+            resolved.chunk_types,
+            resolved.table_id,
+        )
+
+    legacy = to_legacy_document_args(resolved)
+    document_id = legacy["document_id"]
+    document_ids = legacy["document_ids"]
+    # Empty authorized intersection → no retrieval.
+    if resolved.document_ids is not None and len(resolved.document_ids) == 0:
+        logger.info("Metadata filter document intersection empty — returning []")
+        return []
+
     # Multi-attach: retrieve per document so one dominant PDF cannot crowd out others.
     unique_ids: List[str] = []
     if document_ids and not document_id:
@@ -1166,6 +1158,8 @@ def retrieve(
         final_cap = settings.TOP_K_RERANK
         per_doc_k = max(2, (final_cap + len(unique_ids) - 1) // len(unique_ids))
         pooled: List[Dict[str, Any]] = []
+        # Drop document scope from the child filter; each call sets document_id.
+        child_filter = resolved.clone(document_ids=None) if isinstance(resolved, MetadataFilter) else resolved
         for doc_id in unique_ids:
             pooled.extend(
                 retrieve(
@@ -1174,6 +1168,9 @@ def retrieve(
                     document_id=doc_id,
                     document_ids=None,
                     top_k=per_doc_k,
+                    filters=child_filter,
+                    authorized_document_ids=None,
+                    infer_filters=False,
                 )
             )
 
@@ -1251,7 +1248,71 @@ def retrieve(
     stage1_top_k = max(int(settings.TOP_K_RETRIEVAL or 20), int(top_k or 0))
 
     def _stage1_for_queries(search_queries: List[str]) -> List[Dict[str, Any]]:
-        pool: List[Dict[str, Any]] = []
+        from app.rag.retrieval.hyde import dense_embedding_for_query, hyde_enabled
+
+        # ── HyDE path: one dense vector from hypo doc; BM25 on original query ─
+        if hyde_enabled():
+            pool: List[Dict[str, Any]] = []
+            try:
+                query_vector, hypo_text = dense_embedding_for_query(query)
+                if hypo_text:
+                    try:
+                        from app.rag.retrieval.rag_debug import record_rewrites
+
+                        # Telemetry only — hypo never enters answer context.
+                        record_rewrites([f"[hyde] {hypo_text[:500]}"])
+                    except Exception:
+                        pass
+                vector_results = query_chunks(
+                    query_embedding=query_vector,
+                    user_id=user_id,
+                    document_id=document_id,
+                    document_ids=document_ids,
+                    top_k=stage1_top_k,
+                    filters=resolved,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "HyDE/vector retrieval failed, continuing without dense hits: %s",
+                    exc,
+                )
+                vector_results = []
+
+            bm25_results: List[Dict[str, Any]] = []
+            if settings.USE_HYBRID_SEARCH:
+                try:
+                    from app.rag.retrieval.bm25 import query_bm25
+
+                    # Requirement: BM25 always uses the original user question.
+                    bm25_results = query_bm25(
+                        query=query,
+                        user_id=user_id,
+                        document_id=document_id,
+                        document_ids=document_ids,
+                        top_k=stage1_top_k,
+                        filters=resolved,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "BM25 retrieval failed, using vector-only: %s", exc
+                    )
+                    bm25_results = []
+
+            if not vector_results and not bm25_results:
+                return []
+            if settings.USE_HYBRID_SEARCH:
+                merged = rrf_merge(
+                    vector_results=vector_results,
+                    bm25_results=bm25_results,
+                    k=settings.RRF_K,
+                )
+                for chunk in merged:
+                    chunk["score"] = chunk.pop("rrf_score")
+                return merged
+            return vector_results
+
+        # ── Default path: multi-query dense + BM25 per variant ───────────────
+        pool = []
         for search_query in search_queries:
             query_vector = embed_query(search_query)
             try:
@@ -1261,6 +1322,7 @@ def retrieve(
                     document_id=document_id,
                     document_ids=document_ids,
                     top_k=stage1_top_k,
+                    filters=resolved,
                 )
             except Exception as exc:
                 # Chroma SQLite/HNSW faults after concurrent ingest should not
@@ -1280,6 +1342,7 @@ def retrieve(
                         document_id=document_id,
                         document_ids=document_ids,
                         top_k=stage1_top_k,
+                        filters=resolved,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -1394,13 +1457,55 @@ def retrieve(
         final_k = min(final_k, max(3, table_k))
     reranker = get_reranker()
 
-    rerank_enabled = reranker is not None
-    if reranker is not None:
-        top_chunks = reranker.rerank(
-            query=query,
-            documents=candidates,
-            top_k=final_k,
+    # Stage-1 order (pre–Bedrock rerank) for NDCG@10 against rerank scores.
+    stage1_ranked_ids = [
+        str(chunk.get("id"))
+        for chunk in sorted(
+            candidates,
+            key=lambda x: float(x.get("score") or 0),
+            reverse=True,
         )
+        if chunk.get("id") is not None
+    ]
+
+    rerank_enabled = reranker is not None
+    ndcg_at_10 = None
+    rerank_latency_ms: Optional[float] = None
+    rerank_error: Optional[str] = None
+    if reranker is not None:
+        _t_rerank = time.perf_counter()
+        try:
+            top_chunks = reranker.rerank(
+                query=query,
+                documents=candidates,
+                top_k=final_k,
+            )
+        except Exception as exc:
+            rerank_error = str(exc)[:500]
+            logger.warning("Reranker failed, falling back to score sort: %s", exc)
+            candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
+            top_chunks = candidates[:final_k]
+            rerank_enabled = False
+        finally:
+            rerank_latency_ms = round((time.perf_counter() - _t_rerank) * 1000, 2)
+        try:
+            from app.rag.retrieval.ranking_metrics import ndcg_at_k
+
+            relevance_by_id = {
+                str(chunk.get("id")): float(chunk.get("rerank_score") or 0)
+                for chunk in candidates
+                if chunk.get("id") is not None
+                and chunk.get("rerank_score") is not None
+            }
+            if relevance_by_id:
+                ndcg_at_10 = ndcg_at_k(
+                    relevance_by_id,
+                    stage1_ranked_ids,
+                    k=10,
+                )
+        except Exception as exc:
+            logger.debug("NDCG@10 skipped: %s", exc)
+            ndcg_at_10 = None
     else:
         candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
         top_chunks = candidates[:final_k]
@@ -1432,8 +1537,9 @@ def retrieve(
             raw = chunk.get("rerank_score", chunk.get("score", 0))
             chunk["confidence"] = round((raw / max_score) * 100, 1)
             if "rerank_score" in chunk:
-                chunk["score"] = round(chunk["rerank_score"], 4)
-                del chunk["rerank_score"]
+                # Keep both: score = final ranking signal; rerank_score for traces.
+                chunk["score"] = round(float(chunk["rerank_score"]), 4)
+                chunk["rerank_score"] = round(float(chunk["rerank_score"]), 4)
             chunk.setdefault("query_modality", query_modality)
 
     top_chunks = _exclude_soft_deleted_chunks(top_chunks, user_id)
@@ -1464,6 +1570,36 @@ def retrieve(
     method = "hybrid_rrf" if settings.USE_HYBRID_SEARCH else "vector"
     if rerank_enabled:
         method = f"{method}+rerank"
+
+    reranked_ids = [str(c.get("id")) for c in top_chunks if c.get("id")]
+    top_rerank_scores = [
+        round(float(c.get("rerank_score")), 4)
+        for c in top_chunks
+        if c.get("rerank_score") is not None
+    ][:8]
+    reranker_stats = {
+        "enabled": bool(rerank_enabled),
+        "provider": "bedrock" if reranker is not None or rerank_error else None,
+        "model": (
+            (
+                getattr(reranker, "model_name", None)
+                or getattr(settings, "RERANKER_MODEL", None)
+            )
+            if (reranker is not None or rerank_error)
+            else None
+        ),
+        "region": getattr(reranker, "region", None) if reranker is not None else None,
+        "latency_ms": rerank_latency_ms,
+        "candidates_in": len(candidates),
+        "results_out": len(top_chunks),
+        "top_k": final_k,
+        "ndcg_at_10": ndcg_at_10,
+        "stage1_top_ids": stage1_ranked_ids[:10],
+        "reranked_top_ids": reranked_ids[:10],
+        "top_rerank_scores": top_rerank_scores,
+        "error": rerank_error,
+    }
+
     try:
         from app.rag.retrieval.rag_debug import record_retrieval
 
@@ -1489,11 +1625,26 @@ def retrieve(
                 "rewrite_triggered": rewrite_triggered,
                 "top1_rrf_score": top1,
             },
-            selected_chunk_ids=[str(c.get("id")) for c in top_chunks if c.get("id")],
+            selected_chunk_ids=reranked_ids,
+            duration_ms=rerank_latency_ms,
             metadata={
                 "search_queries": search_queries,
                 "rerank_enabled": rerank_enabled,
                 "candidate_count": len(candidates),
+                "ndcg_at_10": ndcg_at_10,
+                "ndcg_at_10_definition": (
+                    "NDCG@10 (Normalized Discounted Cumulative Gain) measures "
+                    "how good your RAG system is at ranking relevant documents "
+                    "in its top 10 results."
+                ),
+                "ndcg_at_10_note": (
+                    "Proxy: stage-1 (hybrid) order scored with Bedrock Cohere "
+                    "Rerank 3.5 relevance. Higher is better (1.0 = ideal). "
+                    "Null when reranker is off or scores are unavailable."
+                    if rerank_enabled
+                    else "Enable RERANKER_ENABLED to compute NDCG@10."
+                ),
+                "reranker": reranker_stats,
             },
         )
     except Exception:

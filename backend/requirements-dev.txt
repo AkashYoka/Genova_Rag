@@ -9,8 +9,8 @@ pytest-cov
 # in app.rag.evaluation.ragas_compat). Avoid upgrading unless shim revalidated.
 ragas==0.2.15
 
-# Local cross-encoder reranker + HF sentence-transformer embeddings
-# (only if RERANKER_ENABLED=true or EMBEDDING_PROVIDER=huggingface)
+# Optional HF sentence-transformer embeddings (EMBEDDING_PROVIDER=huggingface)
+# Reranking uses Bedrock Cohere Rerank 3.5 — not sentence-transformers.
 sentence-transformers
 transformers
 langchain-huggingface

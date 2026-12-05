@@ -377,6 +377,8 @@ def get_agent_executor(
     top_k: Optional[int] = None,
     chat_history: Optional[List[Dict[str, str]]] = None,
     question: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    authorized_document_ids: Optional[List[str]] = None,
 ):
     """
     What: Wire PDF / math / web tools into a LangChain ReAct ``AgentExecutor``.
@@ -390,7 +392,14 @@ def get_agent_executor(
     """
 
     # Initialize tools
-    pdf_tool = PDFSearchTool(user_id=user_id, document_id=document_id, document_ids=document_ids, top_k=top_k)
+    pdf_tool = PDFSearchTool(
+        user_id=user_id,
+        document_id=document_id,
+        document_ids=document_ids,
+        top_k=top_k,
+        filters=filters,
+        authorized_document_ids=authorized_document_ids,
+    )
     tools = [pdf_tool, MathTool(), WebSearchTool()]
 
     chat_llm = _build_chat_llm()
@@ -1162,6 +1171,8 @@ def _generate_answer_direct(
     chat_history: Optional[List[Dict[str, str]]] = None,
     llm_provider: Optional[str] = None,
     session_id: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    authorized_document_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Retrieve-then-generate (non-streaming) for Ollama or Bedrock.
 
@@ -1236,6 +1247,8 @@ def _generate_answer_direct(
                 document_id=document_id,
                 document_ids=document_ids,
                 top_k=top_k or settings.TOP_K_RERANK,
+                filters=filters,
+                authorized_document_ids=authorized_document_ids,
             )
         sources = _sources_from_chunks(chunks)
         if not chunks:
@@ -1441,6 +1454,8 @@ def _generate_answer_stream_direct(
     chat_history: Optional[List[Dict[str, str]]] = None,
     llm_provider: Optional[str] = None,
     session_id: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    authorized_document_ids: Optional[List[str]] = None,
 ) -> Generator[str, None, None]:
     """Streaming twin of ``_generate_answer_direct`` (SSE lines for WS/HTTP stream).
 
@@ -1522,6 +1537,8 @@ def _generate_answer_stream_direct(
                 document_id=document_id,
                 document_ids=document_ids,
                 top_k=top_k or settings.TOP_K_RERANK,
+                filters=filters,
+                authorized_document_ids=authorized_document_ids,
             )
         sources = _sources_from_chunks(chunks)
         if not chunks:
@@ -1760,27 +1777,10 @@ def generate_answer(
     chat_history: Optional[List[Dict[str, str]]] = None,
     llm_provider: Optional[str] = None,
     session_id: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    authorized_document_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Public non-streaming entry used by ``/chat/ask``.
-
-    Exact branch order (code)
-    -------------------------
-    1) is_greeting(question) → short LLM hello, sources=[]  (no retrieve)
-    2) ollama/bedrock (direct RAG) → return _generate_answer_direct(...)
-         on error → ExternalServiceException(...)
-    3) else HuggingFace ReAct:
-         get_agent_executor → executor.invoke → parse_agent_output
-         sources from pdf_tool.last_sources
-         malformed → MALFORMED_OUTPUT_MESSAGE
-
-    Exact example (default Ollama + document question)
-    ------------------------------------------------
-    generate_answer(
-      question=<schedule-table question>,
-      user_id=..., document_id=<document id>, chat_history=[],
-    )
-    → branch 2 → _generate_answer_direct → {"answer": "...", "sources": [...]}
-    """
+    """Public non-streaming entry used by ``/chat/ask``."""
     if getattr(settings, "RAG_DEBUG_ENABLED", False):
         try:
             from app.rag.retrieval.rag_debug import begin_rag_debug
@@ -1871,6 +1871,8 @@ def generate_answer(
                 chat_history,
                 llm_provider=provider,
                 session_id=session_id,
+                filters=filters,
+                authorized_document_ids=authorized_document_ids,
             )
         except Exception as e:
             logger.error("%s direct RAG error: %s", label, e)
@@ -1885,6 +1887,8 @@ def generate_answer(
             top_k=top_k,
             chat_history=chat_history,
             question=question,
+            filters=filters,
+            authorized_document_ids=authorized_document_ids,
         )
         result = executor.invoke({"input": question, "chat_history": formatted_history})
 
@@ -1936,6 +1940,8 @@ def generate_answer_stream(
     chat_history: Optional[List[Dict[str, str]]] = None,
     llm_provider: Optional[str] = None,
     session_id: Optional[str] = None,
+    filters: Optional[Dict[str, Any]] = None,
+    authorized_document_ids: Optional[List[str]] = None,
 ) -> Generator[str, None, None]:
     """Public streaming entry for WebSocket ``/chat/ws`` and ``POST /chat/ask/stream``.
 
@@ -2031,6 +2037,8 @@ def generate_answer_stream(
             chat_history,
             llm_provider=provider,
             session_id=session_id,
+            filters=filters,
+            authorized_document_ids=authorized_document_ids,
         )
         return
 
@@ -2043,6 +2051,8 @@ def generate_answer_stream(
             top_k=top_k,
             chat_history=chat_history,
             question=question,
+            filters=filters,
+            authorized_document_ids=authorized_document_ids,
         )
 
         sources_sent = False
@@ -2146,7 +2156,7 @@ def generate_answer_stream(
 # 7 | retriever._merge_candidates | all variant hits | dedupe doc|page|text[:200] | unique candidates | 8
 # 8 | reranker.get_reranker | (none) | RERANKER_ENABLED False → None | None | 9a
 # 9a | retriever sort+slice | candidates | sort by score; [:TOP_K_RERANK=8]; confidence % | ≤8 chunks | 10
-# 9b | (alt) Reranker.rerank | Q, candidates, top_k=8 | only if enabled; CrossEncoder pairs | ≤8 with rerank_score | 10
+# 9b | (alt) Reranker.rerank | Q, candidates, top_k=8 | only if enabled; Bedrock Cohere Rerank 3.5 | ≤8 with rerank_score | 10
 # 10 | agent._sources_from_chunks | chunks | truncate text 300 | sources for UI | 11
 # 11 | agent._format_context | chunks | "[i] Source: file, Page N\\ntext" | context str | 12
 # 12 | prompts + get_llm_client | context + Q | SYSTEM + RAG_PROMPT; chat_completion qwen2.5:3b | answer str / token stream | UI

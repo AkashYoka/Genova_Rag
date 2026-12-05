@@ -171,6 +171,8 @@ class PDFSearchTool(BaseTool):
     document_id: Optional[str] = None
     document_ids: Optional[List[str]] = None
     top_k: Optional[int] = None
+    filters: Optional[Dict[str, Any]] = None
+    authorized_document_ids: Optional[List[str]] = None
     # We'll store sources here to retrieve them after agent execution
     last_sources: List[Dict[str, Any]] = []
 
@@ -183,6 +185,8 @@ class PDFSearchTool(BaseTool):
                 document_id=self.document_id,
                 document_ids=self.document_ids,
                 top_k=self.top_k,
+                filters=self.filters,
+                authorized_document_ids=self.authorized_document_ids,
             )
 
             # Save for later retrieval

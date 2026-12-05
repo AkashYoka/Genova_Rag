@@ -52,7 +52,15 @@ def test_retrieve_fans_out_transformed_queries_and_merges_duplicates(monkeypatch
     monkeypatch.setattr(retriever, "embed_query", lambda query: f"embedding:{query}")
     monkeypatch.setattr(retriever, "get_reranker", lambda: None)
 
-    def fake_query_chunks(query_embedding, user_id, document_id=None, document_ids=None, top_k=10):
+    def fake_query_chunks(
+        query_embedding,
+        user_id,
+        document_id=None,
+        document_ids=None,
+        top_k=10,
+        filters=None,
+        **_kwargs,
+    ):
         searched_queries.append(query_embedding)
         if query_embedding == "embedding:taxes":
             return [
@@ -117,7 +125,15 @@ def test_retrieve_includes_active_but_excludes_deleted(monkeypatch):
     monkeypatch.setattr(retriever, "get_reranker", lambda: None)
     
     captured_ids = []
-    def fake_query_chunks(query_embedding, user_id, document_id=None, document_ids=None, top_k=10):
+    def fake_query_chunks(
+        query_embedding,
+        user_id,
+        document_id=None,
+        document_ids=None,
+        top_k=10,
+        filters=None,
+        **_kwargs,
+    ):
         captured_ids.append(document_ids)
         return [{"id": "chunk-1", "text": "sample text", "filename": "policy.pdf", "page": 1, "score": 0.5}]
         

@@ -135,6 +135,13 @@ function formatMs(ms?: number | null): string {
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
+function formatNdcg(value: unknown): string {
+  if (value == null || value === "") return "—";
+  const n = typeof value === "number" ? value : Number(value);
+  if (!Number.isFinite(n)) return "—";
+  return n.toFixed(3);
+}
+
 function prettyJson(value: unknown): string {
   try {
     return JSON.stringify(value, null, 2);
@@ -250,11 +257,19 @@ function DetailsBlock({
 }
 
 function ChunkCard({ chunk, index }: { chunk: Record<string, unknown>; index: number }) {
+  const rerank =
+    chunk.rerank_score != null && Number.isFinite(Number(chunk.rerank_score))
+      ? Number(chunk.rerank_score)
+      : null;
   const title = [
     `#${index + 1}`,
     chunk.filename ? String(chunk.filename) : null,
     chunk.page != null ? `page ${chunk.page}` : null,
-    chunk.score != null ? `relevance ${Number(chunk.score).toFixed(3)}` : null,
+    rerank != null
+      ? `rerank ${rerank.toFixed(3)}`
+      : chunk.score != null
+        ? `relevance ${Number(chunk.score).toFixed(3)}`
+        : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -275,6 +290,9 @@ function ChunkCard({ chunk, index }: { chunk: Record<string, unknown>; index: nu
           <span>
             ID <span className="adm-inline-code">{String(chunk.id || "—")}</span>
           </span>
+          {rerank != null ? <span>Rerank score {rerank.toFixed(4)}</span> : null}
+          {chunk.score != null ? <span>Score {Number(chunk.score).toFixed(4)}</span> : null}
+          {chunk.confidence != null ? <span>Confidence {String(chunk.confidence)}%</span> : null}
           {chunk.char_count != null ? <span>{String(chunk.char_count)} characters</span> : null}
           {chunk.section ? <span>Section {String(chunk.section)}</span> : null}
         </div>
@@ -286,9 +304,25 @@ function ChunkCard({ chunk, index }: { chunk: Record<string, unknown>; index: nu
   );
 }
 
+function pickRerankerStats(detail: AITraceDetail): Record<string, unknown> | null {
+  const top = detail.metadata?.reranker;
+  if (top && typeof top === "object") return top as Record<string, unknown>;
+  for (const ret of detail.retrievals || []) {
+    const meta =
+      ret.metadata && typeof ret.metadata === "object"
+        ? (ret.metadata as Record<string, unknown>)
+        : null;
+    if (meta?.reranker && typeof meta.reranker === "object") {
+      return meta.reranker as Record<string, unknown>;
+    }
+  }
+  return null;
+}
+
 export function AiTraceDetail({ detail }: { detail: AITraceDetail }) {
   const userLabel = detail.username || detail.email || detail.user_id?.slice(0, 8) || "—";
   const promptAssembly = (detail.metadata?.prompt_assembly || null) as Record<string, unknown> | null;
+  const reranker = pickRerankerStats(detail);
 
   const chunksToLlm = useMemo(() => {
     const fromCalls = detail.llm_calls.flatMap((c) => c.chunks_sent_to_llm || []);
@@ -399,6 +433,30 @@ export function AiTraceDetail({ detail }: { detail: AITraceDetail }) {
               },
               { term: "Estimated cost", value: formatCost(tokenCostTotal) },
               { term: "Passages used", value: String(detail.retrieved_chunk_count ?? chunksToLlm.length) },
+              {
+                term: "NDCG@10",
+                value: formatNdcg(
+                  detail.metadata?.ndcg_at_10 ?? reranker?.ndcg_at_10,
+                ),
+              },
+              {
+                term: "Reranker",
+                value:
+                  reranker?.enabled === true || detail.metadata?.rerank_enabled === true
+                    ? `On${reranker?.model ? ` · ${String(reranker.model)}` : ""}`
+                    : detail.metadata?.rerank_enabled === false || reranker?.enabled === false
+                      ? "Off"
+                      : "—",
+              },
+              {
+                term: "Rerank latency",
+                value:
+                  reranker?.latency_ms != null
+                    ? formatMs(Number(reranker.latency_ms))
+                    : detail.metadata?.rerank_latency_ms != null
+                      ? formatMs(Number(detail.metadata.rerank_latency_ms))
+                      : "—",
+              },
               { term: "Trace ID", value: <CopyValue value={detail.trace_id} label="trace ID" /> },
               {
                 term: "Conversation",
@@ -418,6 +476,13 @@ export function AiTraceDetail({ detail }: { detail: AITraceDetail }) {
               },
             ]}
           />
+          <p className="adm-hint" style={{ marginTop: 12 }}>
+            NDCG@10 (Normalized Discounted Cumulative Gain) measures how good your RAG system is at
+            ranking relevant documents in its top 10 results.
+            {typeof detail.metadata?.ndcg_at_10_note === "string" && detail.metadata.ndcg_at_10_note
+              ? ` ${detail.metadata.ndcg_at_10_note}`
+              : ""}
+          </p>
         </div>
       </Card>
 
@@ -557,21 +622,124 @@ export function AiTraceDetail({ detail }: { detail: AITraceDetail }) {
         )}
       </Card>
 
+      <Card
+        title="Reranker"
+        description="Bedrock Cohere Rerank stats for this question (stage-2 ranking)."
+      >
+        {!reranker ? (
+          <EmptyState
+            title="No reranker stats recorded"
+            text="Ask a new question with RERANKER_ENABLED=true to capture model, latency, NDCG@10, and score lists."
+          />
+        ) : (
+          <div className="adm-card__body--pad adm-stack" style={{ gap: 10 }}>
+            <DefinitionList
+              items={[
+                {
+                  term: "Status",
+                  value: reranker.enabled ? (
+                    <Badge tone="ok">Enabled</Badge>
+                  ) : (
+                    <Badge tone="warn">Disabled / fallback</Badge>
+                  ),
+                },
+                { term: "Provider", value: String(reranker.provider || "—") },
+                { term: "Model", value: String(reranker.model || "—") },
+                { term: "Region", value: String(reranker.region || "—") },
+                {
+                  term: "Latency",
+                  value:
+                    reranker.latency_ms != null
+                      ? formatMs(Number(reranker.latency_ms))
+                      : "—",
+                },
+                {
+                  term: "Candidates in → out",
+                  value: `${String(reranker.candidates_in ?? "—")} → ${String(reranker.results_out ?? "—")} (top_k=${String(reranker.top_k ?? "—")})`,
+                },
+                {
+                  term: "NDCG@10",
+                  value: formatNdcg(reranker.ndcg_at_10 ?? detail.metadata?.ndcg_at_10),
+                },
+                {
+                  term: "Top rerank scores",
+                  value: Array.isArray(reranker.top_rerank_scores)
+                    ? (reranker.top_rerank_scores as unknown[])
+                        .map((s) => Number(s).toFixed(3))
+                        .join(", ") || "—"
+                    : "—",
+                },
+              ]}
+            />
+            {reranker.error ? (
+              <Callout tone="danger">
+                <strong>Reranker error:</strong> {String(reranker.error)}
+              </Callout>
+            ) : null}
+            <p className="adm-hint">
+              NDCG@10 uses Bedrock relevance scores as labels over the stage-1 (hybrid) order.
+              Higher is better (1.0 = ideal). Hypothetical / HyDE text is never scored here.
+            </p>
+            <DetailsBlock summary="Stage-1 vs reranked IDs">
+              <PreBlock>
+                {prettyJson({
+                  stage1_top_ids: reranker.stage1_top_ids || [],
+                  reranked_top_ids: reranker.reranked_top_ids || [],
+                })}
+              </PreBlock>
+            </DetailsBlock>
+            <DetailsBlock summary="Raw reranker payload">
+              <PreBlock>{prettyJson(reranker)}</PreBlock>
+            </DetailsBlock>
+          </div>
+        )}
+      </Card>
+
       <Card title={`Searches (${detail.retrievals.length})`} description="How the platform looked for relevant passages.">
         {detail.retrievals.length === 0 ? (
           <EmptyState title="No searches recorded" />
         ) : (
           <div className="adm-card__body--pad adm-stack" style={{ gap: 8 }}>
-            {detail.retrievals.map((ret) => (
+            {detail.retrievals.map((ret) => {
+              const retMeta =
+                ret.metadata && typeof ret.metadata === "object"
+                  ? (ret.metadata as Record<string, unknown>)
+                  : {};
+              const retRr =
+                retMeta.reranker && typeof retMeta.reranker === "object"
+                  ? (retMeta.reranker as Record<string, unknown>)
+                  : null;
+              const retNdcg = formatNdcg(retMeta.ndcg_at_10 ?? retRr?.ndcg_at_10);
+              const rrHint = retRr
+                ? ` · rerank ${retRr.enabled ? "on" : "off"}${retRr.latency_ms != null ? ` ${formatMs(Number(retRr.latency_ms))}` : ""}`
+                : "";
+              return (
               <DetailsBlock
                 key={ret.id}
-                summary={`${ret.search_method || "Search"} · ${ret.result_count ?? (ret.chunks || []).length} matches · ${formatMs(ret.duration_ms)}`}
+                summary={`${ret.search_method || "Search"} · ${ret.result_count ?? (ret.chunks || []).length} matches · NDCG@10 ${retNdcg}${rrHint} · ${formatMs(ret.duration_ms)}`}
               >
                 {ret.search_query ? (
                   <>
                     <strong style={{ fontSize: 12 }}>Query</strong>
                     <PreBlock>{ret.search_query}</PreBlock>
                   </>
+                ) : null}
+                {retRr ? (
+                  <p className="adm-hint">
+                    <strong>Reranker:</strong>{" "}
+                    {retRr.enabled ? "on" : "off"}
+                    {retRr.model ? ` · ${String(retRr.model)}` : ""}
+                    {retRr.latency_ms != null
+                      ? ` · ${formatMs(Number(retRr.latency_ms))}`
+                      : ""}
+                    {` · ${String(retRr.candidates_in ?? "?")} → ${String(retRr.results_out ?? "?")} chunks`}
+                    {retNdcg !== "—" ? ` · NDCG@10 ${retNdcg}` : ""}
+                  </p>
+                ) : retNdcg !== "—" ? (
+                  <p className="adm-hint">
+                    <strong>NDCG@10:</strong> {retNdcg} — measures how good ranking is in the top 10
+                    results.
+                  </p>
                 ) : null}
                 {ret.document_names && (ret.document_names as string[]).length ? (
                   <p className="adm-hint">
@@ -592,7 +760,8 @@ export function AiTraceDetail({ detail }: { detail: AITraceDetail }) {
                   </DetailsBlock>
                 ) : null}
               </DetailsBlock>
-            ))}
+              );
+            })}
           </div>
         )}
       </Card>

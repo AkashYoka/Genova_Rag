@@ -29,7 +29,12 @@ _chroma_client = None
 # Serialize Chroma SQLite access inside each process. Concurrent query/add
 # against PersistentClient frequently surfaces:
 #   sqlite3.InternalError: Error executing plan: Internal error: Error finding id
+#   Error getting collection with segments: Failed to get segments
+#   Error in compaction: ...
 _chroma_lock = threading.RLock()
+# Nesting depth for `_chroma_exclusive` (guarded by `_chroma_lock`). Nested
+# callers must not open a second lock-file FD — that deadlocks on flock/msvcrt.
+_chroma_exclusive_depth = 0
 # When Celery (or another process) writes vectors, this process's in-memory
 # HNSW/SQLite plan goes stale. A generation stamp on disk lets readers reopen
 # before the next query instead of waiting to hit "Error finding id".
@@ -39,11 +44,32 @@ _CHROMA_TRANSIENT_MARKERS = (
     "error finding id",
     "database is locked",
     "disk i/o error",
+    "(code: 522)",
     "database disk image is malformed",
+    "failed to get segments",
+    "error getting collection with segments",
+    "error in compaction",
+    "failed to apply logs",
+    "error reading from metadata segment",
+    "error sending backfill request to compactor",
+)
+# Errors that usually mean the in-process PersistentClient is poisoned and
+# must be reopened (not just retried against the same handle).
+_CHROMA_STALE_HANDLE_MARKERS = (
+    "error finding id",
+    "failed to get segments",
+    "error getting collection with segments",
+    "error in compaction",
+    "failed to apply logs",
+    "error reading from metadata segment",
+    "error sending backfill request to compactor",
+    "disk i/o error",
+    "(code: 522)",
 )
 _CHROMA_MAX_ATTEMPTS = 5
 _CHROMA_RETRY_BASE_SEC = 0.05
 _CHROMA_FINDING_ID_RETRY_BASE_SEC = 0.2
+_CHROMA_LOCK_WAIT_SEC = 120.0
 
 # ILLUSTRATIVE ids used only in comments (from a prior UI test session shape;
 # not read from the DB by this documentation).
@@ -60,7 +86,31 @@ def _is_chroma_transient_error(exc: BaseException) -> bool:
     if any(marker in msg for marker in _CHROMA_TRANSIENT_MARKERS):
         return True
     name = type(exc).__name__.lower()
-    return name in {"internalerror", "operationalerror"} and "sqlite" in msg
+    return name in {"internalerror", "operationalerror"} and (
+        "sqlite" in msg or "segment" in msg or "compaction" in msg
+    )
+
+
+def _is_chroma_stale_handle_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _CHROMA_STALE_HANDLE_MARKERS)
+
+
+def _is_chroma_segment_error(exc: BaseException) -> bool:
+    """True for corrupt/racy local Chroma faults that justify recreate-heal."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "failed to get segments",
+            "error getting collection with segments",
+            "error in compaction",
+            "failed to apply logs",
+            "error reading from metadata segment",
+            "disk i/o error",
+            "(code: 522)",
+        )
+    )
 
 
 def _generation_path() -> str:
@@ -111,38 +161,97 @@ def _harden_chroma_sqlite(persist_dir: str) -> None:
         logger.warning("Could not harden Chroma SQLite pragmas: %s", exc)
 
 
+def _acquire_cross_process_lock(lock_file) -> str:
+    """Acquire an exclusive cross-process lock. Returns backend name or ''."""
+    # POSIX: flock is reliable across FastAPI + Celery workers.
+    try:
+        import fcntl
+
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        return "fcntl"
+    except (ImportError, OSError, AttributeError):
+        pass
+
+    # Windows: fcntl is missing; msvcrt.locking is required so the API process
+    # and Celery do not race the same chroma.sqlite3 (that race surfaces as
+    # "Failed to get segments" / "Error in compaction" during ingest).
+    try:
+        import msvcrt
+
+        if lock_file.tell() == 0:
+            lock_file.write(b"0")
+            lock_file.flush()
+        deadline = time.time() + _CHROMA_LOCK_WAIT_SEC
+        while True:
+            lock_file.seek(0)
+            try:
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
+                return "msvcrt"
+            except OSError:
+                if time.time() >= deadline:
+                    raise
+                time.sleep(0.1)
+    except Exception as exc:
+        logger.warning(
+            "Chroma cross-process lock unavailable (%s); concurrent "
+            "API+Celery writes may corrupt the index",
+            exc,
+        )
+    return ""
+
+
+def _release_cross_process_lock(lock_file, backend: str) -> None:
+    if backend == "fcntl":
+        try:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        except Exception:
+            pass
+    elif backend == "msvcrt":
+        try:
+            import msvcrt
+
+            lock_file.seek(0)
+            msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        except Exception:
+            pass
+
+
 @contextmanager
 def _chroma_exclusive() -> Iterator[None]:
     """Exclusive Chroma section (process lock + cross-process file lock)."""
+    global _chroma_exclusive_depth
     with _chroma_lock:
-        lock_path = os.path.join(settings.CHROMA_PERSIST_DIR, ".chroma_access.lock")
-        os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
-        # Cross-process lock so app + Celery worker do not hit SQLite together.
-        with open(lock_path, "a+", encoding="utf-8") as lock_file:
-            try:
-                import fcntl
-
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            except Exception:
-                # Windows host / missing fcntl: process lock still applies.
-                pass
+        if _chroma_exclusive_depth > 0:
+            # Already hold the cross-process lock on this thread.
+            _chroma_exclusive_depth += 1
             try:
                 yield
             finally:
-                try:
-                    import fcntl
+                _chroma_exclusive_depth -= 1
+            return
 
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-                except Exception:
-                    pass
+        lock_path = os.path.join(settings.CHROMA_PERSIST_DIR, ".chroma_access.lock")
+        os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
+        # Binary mode required for msvcrt.locking on Windows.
+        with open(lock_path, "a+b") as lock_file:
+            backend = _acquire_cross_process_lock(lock_file)
+            _chroma_exclusive_depth = 1
+            try:
+                yield
+            finally:
+                _chroma_exclusive_depth = 0
+                _release_cross_process_lock(lock_file, backend)
 
 
 def reset_chroma_client(*, reason: str = "") -> None:
     """Drop the process-wide PersistentClient so the next call re-opens on disk.
 
     Needed after concurrent writers (ingest + query) leave a stale HNSW/SQLite
-    plan that surfaces as ``Error finding id``. A fresh client from another
-    process can query successfully while this process's handle is poisoned.
+    plan that surfaces as ``Error finding id`` / ``Failed to get segments``.
+    A fresh client from another process can query successfully while this
+    process's handle is poisoned.
     """
     global _chroma_client, _client_opened_generation
     with _chroma_lock:
@@ -167,8 +276,7 @@ def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
             if attempt >= _CHROMA_MAX_ATTEMPTS or not _is_chroma_transient_error(exc):
                 raise
             # Stale in-process handle after concurrent ingest: reopen client.
-            msg = str(exc).lower()
-            if "error finding id" in msg:
+            if _is_chroma_stale_handle_error(exc):
                 reset_chroma_client(reason=f"{operation_name} attempt {attempt}")
                 delay = _CHROMA_FINDING_ID_RETRY_BASE_SEC * (2 ** (attempt - 1))
             else:
@@ -184,6 +292,76 @@ def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
             time.sleep(delay)
     assert last_exc is not None
     raise last_exc
+
+
+def _open_user_collection(user_id: str):
+    """get_or_create the per-user collection (caller must hold exclusive lock)."""
+    client = get_chroma_client()
+    return client.get_or_create_collection(
+        name=get_collection_name(user_id),
+        metadata={"hnsw:space": "cosine"},
+    )
+
+
+def _recreate_user_collection(user_id: str, *, reason: str = "") -> None:
+    """Drop and recreate a broken per-user collection (last-resort heal).
+
+    Used when Chroma reports segment/compaction corruption that retries cannot
+    clear. Other documents in this collection must be re-ingested afterward.
+    """
+    collection_name = get_collection_name(user_id)
+
+    def _recreate():
+        client = get_chroma_client()
+        try:
+            client.delete_collection(name=collection_name)
+        except Exception as exc:
+            logger.warning(
+                "Could not delete broken collection %s before recreate: %s",
+                collection_name,
+                exc,
+            )
+        # Ensure the next get_or_create sees a clean client.
+        reset_chroma_client(reason=f"recreate:{collection_name}")
+        client = get_chroma_client()
+        client.get_or_create_collection(
+            name=collection_name,
+            metadata={"hnsw:space": "cosine"},
+        )
+
+    _chroma_retry(f"recreate_collection:{collection_name}", _recreate)
+    bump_chroma_generation(reason=reason or f"recreate:{collection_name}")
+    reset_chroma_client(reason=reason or f"after recreate:{collection_name}")
+    logger.error(
+        "Recreated broken Chroma collection %s%s — re-ingest other docs for this user",
+        collection_name,
+        f" ({reason})" if reason else "",
+    )
+
+
+def _ensure_user_collection(user_id: str):
+    """Open the per-user collection; heal segment corruption once if needed."""
+    collection_name = get_collection_name(user_id)
+    try:
+        return _chroma_retry(
+            "get_or_create_collection",
+            lambda: _open_user_collection(user_id),
+        )
+    except Exception as exc:
+        if not _is_chroma_segment_error(exc):
+            raise
+        logger.error(
+            "Chroma segment error opening %s: %s — recreating collection",
+            collection_name,
+            exc,
+        )
+        _recreate_user_collection(
+            user_id, reason=f"segment_error:{collection_name}"
+        )
+        return _chroma_retry(
+            "get_or_create_collection_after_recreate",
+            lambda: _open_user_collection(user_id),
+        )
 
 
 def get_chroma_client():
@@ -335,6 +513,7 @@ def store_chunks(
     resume_from_batch: int = 0,
     batch_size: int = 50,
     on_batch_committed: Optional[Callable[[int, int], None]] = None,
+    _segment_heal_attempted: bool = False,
 ) -> int:
     """Embed + upsert chunks into Chroma; rebuild BM25 for the same document.
 
@@ -346,6 +525,7 @@ def store_chunks(
         batch_size: Embedding / Chroma write batch size.
         on_batch_committed: Optional ``(batches_done, total_batches)`` after each
             successful Chroma write — used for ingest checkpoints.
+        _segment_heal_attempted: Internal — prevents infinite recreate loops.
 
     Returns:
         Number of chunks represented in the final index (len(chunks)).
@@ -379,6 +559,10 @@ def store_chunks(
     total_batches = (len(texts) + batch_size - 1) // batch_size
     start_batch = max(0, min(int(resume_from_batch or 0), total_batches))
 
+    # Ensure the collection can be opened before embedding work is wasted.
+    # Heals "Error getting collection with segments: Failed to get segments".
+    _ensure_user_collection(user_id)
+
     # Fresh run: wipe prior vectors only once, before the first new batch write.
     # Resume: keep already-written batches and append the remainder.
     wiped = start_batch > 0
@@ -405,11 +589,7 @@ def store_chunks(
             _metadatas=batch_metadatas,
             _docs=batch_texts,
         ):
-            client = get_chroma_client()
-            collection = client.get_or_create_collection(
-                name=collection_name,
-                metadata={"hnsw:space": "cosine"},
-            )
+            collection = _open_user_collection(user_id)
             # Prefer upsert so a resumed overlapping batch is idempotent.
             add_fn = getattr(collection, "upsert", None) or collection.add
             add_fn(
@@ -419,7 +599,31 @@ def store_chunks(
                 documents=_docs,
             )
 
-        _chroma_retry("collection.add", _add_batch)
+        try:
+            _chroma_retry("collection.add", _add_batch)
+        except Exception as exc:
+            if _segment_heal_attempted or not _is_chroma_segment_error(exc):
+                raise
+            logger.error(
+                "Chroma segment error during add for %s: %s — recreating and rewriting from batch 0",
+                collection_name,
+                exc,
+            )
+            _recreate_user_collection(
+                user_id, reason=f"add_segment_error:{document_id}"
+            )
+            # Collection was wiped; rewrite every batch including earlier ones.
+            return store_chunks(
+                chunks,
+                document_id,
+                filename,
+                user_id,
+                on_progress=on_progress,
+                resume_from_batch=0,
+                batch_size=batch_size,
+                on_batch_committed=on_batch_committed,
+                _segment_heal_attempted=True,
+            )
         total_stored = min(len(texts), total_stored + len(batch_texts))
         batches_done = batch_idx + 1
         if on_progress:
@@ -454,60 +658,40 @@ def query_chunks(
     document_id: Optional[str] = None,
     document_ids: Optional[List[str]] = None,
     top_k: int = 10,
+    filters: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Semantic search: nearest neighbors to ``query_embedding`` in the user collection.
 
-    Filtering (exact code):
-        if document_id:   where = {"document_id": {"$eq": document_id}}
-        elif document_ids: where = {"document_id": {"$in": document_ids}}
-        else:             where = None  (all docs for that user)
+    Filtering:
+        Legacy ``document_id`` / ``document_ids`` remain supported.
+        Optional ``filters`` (MetadataFilter) adds chunk-level Chroma ``where``
+        clauses (chunk_type, page, table_id, …). Section *contains* cannot be
+        expressed in Chroma; those queries over-fetch then post-filter before
+        returning top_k so eligibility is not applied after truncation of a
+        small candidate set.
 
-    Score transform (exact):
-        Chroma returns cosine ``distance``; this function sets
+    Score transform:
         ``score = round(1 - distance, 4)`` (higher = more similar).
-
-    Exact ask example (from retrieve with defaults)
-    -----------------------------------------------
-    IN:
-      query_embedding = embed_query(_EX_Q)   # List[float] len 768
-      user_id = _EX_USER
-      document_id = _EX_DOC                  # dashboard selected Xolair only
-      document_ids = None
-      top_k = settings.TOP_K_RETRIEVAL (= 20 when retrieve uses default)
-
-    Ops:
-      collection = client.get_collection("user_f3d989fb_79af_...")
-      results = collection.query(
-        query_embeddings=[query_embedding],
-        n_results=20,
-        where={"document_id": {"$eq": _EX_DOC}},
-        include=["documents", "metadatas", "distances"],
-      )
-
-    OUT (ILLUSTRATIVE one hit; shape is real):
-      [{
-        "id": "8c57d30c-9568-4437-b51f-b52d9ac495d1_42",
-        "text": "Recommended schedule value is 300 ... every 4 weeks.",
-        "filename": "document.pdf",
-        "document_id": "8c57d30c-...",
-        "page": 9,
-        "chunk_type": "text",
-        "bbox": "",
-        "score": 0.8123,   # ILLUSTRATIVE similarity
-      }, ... up to 20 items]
-
-    Fallback: missing collection → warning + ``[]``.
-
-    Next: ``retriever.rrf_merge(vector_results, bm25_results)``.
     """
+    from app.rag.retrieval.metadata_filters import (
+        from_document_scope,
+        merge_filters,
+        needs_post_filter,
+        to_chroma_where,
+        chunk_matches,
+    )
+
     collection_name = get_collection_name(user_id)
 
-    # ── Build filter ─────────────────────────────────
-    where_filter = None
-    if document_id:
-        where_filter = {"document_id": {"$eq": document_id}}
-    elif document_ids:
-        where_filter = {"document_id": {"$in": document_ids}}
+    scope = from_document_scope(document_id, document_ids, source="explicit")
+    mf = merge_filters(filters, scope) if filters is not None else scope
+    where_filter = to_chroma_where(mf)
+
+    # Over-fetch when post-filter is required (e.g. section contains).
+    fetch_k = top_k
+    post = needs_post_filter(mf)
+    if post:
+        fetch_k = max(top_k * 5, top_k)
 
     def _query():
         client = get_chroma_client()
@@ -518,7 +702,7 @@ def query_chunks(
         # ChromaDB always returns ids; do not pass "ids" in include (1.x rejects it).
         return collection.query(
             query_embeddings=[query_embedding],
-            n_results=top_k,
+            n_results=fetch_k,
             where=where_filter,
             include=["documents", "metadatas", "distances"],
         )
@@ -601,7 +785,10 @@ def query_chunks(
                     chunk[key] = metadata[key]
             chunks.append(chunk)
 
-    return chunks
+    # Apply non-pushable eligibility (e.g. section contains) before truncating.
+    if post and mf is not None and not mf.is_empty():
+        chunks = [c for c in chunks if chunk_matches(c, mf)]
+    return chunks[:top_k]
 
 
 def get_chunks_by_ids(user_id: str, chunk_ids: List[str]) -> List[Dict[str, Any]]:
@@ -720,7 +907,27 @@ def delete_document_chunks(document_id: str, user_id: str):
             bump_chroma_generation(reason=f"delete_chunks:{document_id}")
             reset_chroma_client(reason=f"after delete_chunks:{document_id}")
     except Exception as e:
-        logger.warning(f"Error deleting chunks: {e}")
+        if _is_chroma_segment_error(e):
+            # Broken segment index — empty recreate so the subsequent upsert can
+            # proceed. Other docs for this user need re-ingest.
+            logger.error(
+                "Chroma segment error deleting %s from %s: %s — recreating collection",
+                document_id,
+                collection_name,
+                e,
+            )
+            try:
+                _recreate_user_collection(
+                    user_id, reason=f"delete_segment_error:{document_id}"
+                )
+            except Exception as recreate_exc:
+                logger.error(
+                    "Failed to recreate collection %s after segment error: %s",
+                    collection_name,
+                    recreate_exc,
+                )
+        else:
+            logger.warning(f"Error deleting chunks: {e}")
 
 
 def delete_user_collection(user_id: str):

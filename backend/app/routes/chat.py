@@ -9,7 +9,7 @@ import time
 from datetime import datetime, timezone
 from io import BytesIO
 import logging
-from typing import Optional, List
+from typing import Optional, List, Tuple
 
 from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect, Query
 from fastapi.responses import Response, StreamingResponse
@@ -104,6 +104,94 @@ def _require_active_owned_documents(
     if missing:
         _raise_source_unavailable()
     return docs
+
+
+def _normalize_chat_document_scope(
+    document_id: Optional[str],
+    document_ids: Optional[List[str]],
+) -> Tuple[Optional[str], Optional[List[str]]]:
+    """Prefer multi-attach list over a single document_id (matches WS behavior)."""
+    cleaned_ids: Optional[List[str]] = None
+    if document_ids:
+        cleaned_ids = [str(d) for d in document_ids if d]
+        if not cleaned_ids:
+            cleaned_ids = None
+    if cleaned_ids:
+        return None, cleaned_ids
+    if document_id:
+        return str(document_id), None
+    return None, None
+
+
+def _validate_chat_filters(raw_filters: Optional[dict]) -> Optional[dict]:
+    """Whitelist-validate optional ChatRequest.filters; raise on bad keys."""
+    if not raw_filters:
+        return None
+    from app.rag.retrieval.metadata_filters import from_mapping
+
+    try:
+        mf = from_mapping(raw_filters, source="explicit")
+    except ValueError as exc:
+        raise ValidationException(str(exc)) from exc
+    # Return a plain dict of only allowed, non-empty fields for transport.
+    out: dict = {}
+    if mf.document_ids:
+        out["document_ids"] = list(mf.document_ids)
+    if mf.chunk_types:
+        out["chunk_type"] = mf.chunk_types[0] if len(mf.chunk_types) == 1 else list(mf.chunk_types)
+    if mf.page is not None:
+        out["page"] = mf.page
+    if mf.page_start is not None:
+        out["page_start"] = mf.page_start
+    if mf.page_end is not None:
+        out["page_end"] = mf.page_end
+    if mf.section:
+        out["section"] = mf.section
+    if mf.section_id:
+        out["section_id"] = mf.section_id
+    if mf.parent_section_id:
+        out["parent_section_id"] = mf.parent_section_id
+    if mf.table_id:
+        out["table_id"] = mf.table_id
+    return out or None
+
+
+def _validate_ready_owned_scope(
+    db: Session,
+    user_id,
+    document_id: Optional[str],
+    document_ids: Optional[List[str]],
+) -> List[str]:
+    """Validate ownership + ready status; return authorized document id list."""
+    authorized: List[str] = []
+    if document_id:
+        doc = _get_active_owned_document(db, user_id, document_id)
+        if not doc:
+            _raise_source_unavailable()
+        if doc.status != "ready":
+            progress = getattr(doc, "processing_progress", None)
+            stage = getattr(doc, "processing_stage", None)
+            detail = f"Document is still {doc.status}. Please wait for processing to complete."
+            if progress is not None:
+                detail += f" Progress: {progress}%"
+            if stage:
+                detail += f" Stage: {stage}"
+            raise ValidationException(detail)
+        doc.last_accessed_at = datetime.now(timezone.utc)
+        authorized = [str(doc.id)]
+    elif document_ids:
+        docs = _require_active_owned_documents(db, user_id, [str(d) for d in document_ids])
+        not_ready = [doc.original_name for doc in docs if doc.status != "ready"]
+        if not_ready:
+            raise ValidationException(
+                f"Some documents are still processing: {', '.join(not_ready)}. Please wait."
+            )
+        for doc in docs:
+            doc.last_accessed_at = datetime.now(timezone.utc)
+        authorized = [str(doc.id) for doc in docs]
+    if authorized:
+        db.commit()
+    return authorized
 
 
 def _infer_usage_type(usage: Optional[dict], quiz=None) -> str:
@@ -519,6 +607,20 @@ async def chat_ws(websocket: WebSocket, token: Optional[str] = Query(None)):
                 _bind_ws_trace(trace_ctx)
             except Exception:
                 pass
+            ws_filters = None
+            try:
+                raw_filters = payload.get("filters") if isinstance(payload, dict) else None
+                if isinstance(raw_filters, dict):
+                    ws_filters = _validate_chat_filters(raw_filters)
+            except ValidationException as exc:
+                await websocket.send_json({"type": "error", "data": str(exc)})
+                await websocket.close()
+                return
+            authorized_ids = None
+            if document_id:
+                authorized_ids = [str(document_id)]
+            elif document_ids:
+                authorized_ids = [str(d) for d in document_ids]
             for chunk in generate_answer_stream(
                 question=question,
                 user_id=user.id,
@@ -527,6 +629,8 @@ async def chat_ws(websocket: WebSocket, token: Optional[str] = Query(None)):
                 chat_history=chat_history,
                 llm_provider=llm_provider,
                 session_id=str(session_id),
+                filters=ws_filters,
+                authorized_document_ids=authorized_ids,
             ):
                 # chunk is SSE-style string like 'data: {json}\n\n' or similar
                 try:
@@ -890,6 +994,8 @@ def generate_answer(
     chat_history: Optional[list] = None,
     llm_provider: Optional[str] = None,
     session_id: Optional[str] = None,
+    filters: Optional[dict] = None,
+    authorized_document_ids: Optional[List[str]] = None,
 ):
     from app.rag.llm.agent import generate_answer as _generate_answer
 
@@ -902,6 +1008,8 @@ def generate_answer(
         chat_history=chat_history,
         llm_provider=llm_provider,
         session_id=session_id,
+        filters=filters,
+        authorized_document_ids=authorized_document_ids,
     )
 
 
@@ -914,6 +1022,8 @@ def generate_answer_stream(
     chat_history: Optional[list] = None,
     llm_provider: Optional[str] = None,
     session_id: Optional[str] = None,
+    filters: Optional[dict] = None,
+    authorized_document_ids: Optional[List[str]] = None,
 ):
     from app.rag.llm.agent import generate_answer_stream as _generate_answer_stream
 
@@ -926,6 +1036,8 @@ def generate_answer_stream(
         chat_history=chat_history,
         llm_provider=llm_provider,
         session_id=session_id,
+        filters=filters,
+        authorized_document_ids=authorized_document_ids,
     )
 
 
@@ -1004,41 +1116,13 @@ def ask_question(
         except UnsafePromptError as exc:
             raise ValidationException(str(exc)) from exc
 
-        # Validate document exists if specified
-        if payload.document_id:
-            doc = _get_active_owned_document(db, user_id, payload.document_id)
-            if not doc:
-                _raise_source_unavailable()
-
-            if doc.status != "ready":
-                progress = getattr(doc, "processing_progress", None)
-                stage = getattr(doc, "processing_stage", None)
-                detail = f"Document is still {doc.status}. Please wait for processing to complete."
-                if progress is not None:
-                    detail += f" Progress: {progress}%"
-                if stage:
-                    detail += f" Stage: {stage}"
-                raise ValidationException(detail)
-
-            # Update last_accessed_at timestamp
-            doc.last_accessed_at = datetime.now(timezone.utc)
-            db.commit()
-
-        # Validate documents if multiple specified
-        elif payload.document_ids:
-            docs = _require_active_owned_documents(
-                db, user_id, [str(d) for d in payload.document_ids]
-            )
-
-            not_ready = [doc.original_name for doc in docs if doc.status != "ready"]
-            if not_ready:
-                raise ValidationException(
-                    f"Some documents are still processing: {', '.join(not_ready)}. Please wait."
-                )
-
-            for doc in docs:
-                doc.last_accessed_at = datetime.now(timezone.utc)
-            db.commit()
+        scope_doc_id, scope_doc_ids = _normalize_chat_document_scope(
+            payload.document_id, payload.document_ids
+        )
+        authorized_document_ids = _validate_ready_owned_scope(
+            db, user_id, scope_doc_id, scope_doc_ids
+        )
+        chat_filters = _validate_chat_filters(payload.filters)
 
         # Resolve owned session (never accept foreign session IDs)
         session = _resolve_owned_session(db, user_id, payload.session_id)
@@ -1056,17 +1140,17 @@ def ask_question(
         chat_history = _load_prompt_chat_history(db, user_id, session_id)
 
         attach_meta = None
-        if payload.document_ids:
+        if scope_doc_ids:
             attach_docs = (
                 db.query(Document)
-                .filter(Document.id.in_(payload.document_ids), Document.user_id == user_id)
+                .filter(Document.id.in_(scope_doc_ids), Document.user_id == user_id)
                 .all()
             )
             attach_meta = _attachments_from_docs(attach_docs)
-        elif payload.document_id:
+        elif scope_doc_id:
             one = (
                 db.query(Document)
-                .filter(Document.id == payload.document_id, Document.user_id == user_id)
+                .filter(Document.id == scope_doc_id, Document.user_id == user_id)
                 .first()
             )
             if one:
@@ -1074,7 +1158,7 @@ def ask_question(
         user_sources = (
             _enriched_sources_payload([], attachments=attach_meta) if attach_meta else None
         )
-        msg_doc_id = _message_document_fk(payload.document_id, payload.document_ids)
+        msg_doc_id = _message_document_fk(scope_doc_id, scope_doc_ids)
 
         # Persist user turn first so context survives generator/LLM failures
         try:
@@ -1098,9 +1182,11 @@ def ask_question(
                 {"error": str(exc)[:200]},
             ) from exc
 
-        cache_doc_key = str(payload.document_id or "")
-        if payload.document_ids:
-            cache_doc_key = "multi:" + ",".join(sorted(payload.document_ids))
+        cache_doc_key = str(scope_doc_id or "")
+        if scope_doc_ids:
+            cache_doc_key = "multi:" + ",".join(sorted(scope_doc_ids))
+        if chat_filters:
+            cache_doc_key = f"{cache_doc_key}|f:{json.dumps(chat_filters, sort_keys=True)}"
         cache_question = payload.question
         if payload.llm_provider:
             cache_question = f"[{payload.llm_provider}] {payload.question}"
@@ -1149,19 +1235,21 @@ def ask_question(
             return ChatResponse(
                 answer=answer,
                 sources=cached_sources,
-                document_id=payload.document_id,
+                document_id=scope_doc_id,
                 trace_id=trace_id,
             )
 
         result = generate_answer(
             question=payload.question,
             user_id=user_id,
-            document_id=payload.document_id,
-            document_ids=payload.document_ids,
+            document_id=scope_doc_id,
+            document_ids=scope_doc_ids,
             top_k=payload.top_k,
             chat_history=chat_history,
             llm_provider=payload.llm_provider,
             session_id=str(session_id),
+            filters=chat_filters,
+            authorized_document_ids=authorized_document_ids or None,
         )
 
         # Bind chunks retrieved to request state and context variables
@@ -1234,7 +1322,7 @@ def ask_question(
         return ChatResponse(
             answer=result["answer"],
             sources=safe_sources,
-            document_id=payload.document_id,
+            document_id=scope_doc_id,
             quiz=_coerce_quiz_payload(quiz_data),
             trace_id=trace_id,
         )
@@ -1311,41 +1399,13 @@ def ask_question_stream(
     except UnsafePromptError as exc:
         raise ValidationException(str(exc)) from exc
 
-    # Validate document
-    if payload.document_id:
-        doc = _get_active_owned_document(db, user_id, payload.document_id)
-        if not doc:
-            _raise_source_unavailable()
-
-        if doc.status != "ready":
-            progress = getattr(doc, "processing_progress", None)
-            stage = getattr(doc, "processing_stage", None)
-            detail = f"Document is still {doc.status}. Please wait for processing to complete."
-            if progress is not None:
-                detail += f" Progress: {progress}%"
-            if stage:
-                detail += f" Stage: {stage}"
-            raise ValidationException(detail)
-
-        # Update last_accessed_at timestamp
-        doc.last_accessed_at = datetime.now(timezone.utc)
-        db.commit()
-
-    # Validate documents if multiple specified
-    elif payload.document_ids:
-        docs = _require_active_owned_documents(
-            db, user_id, [str(d) for d in payload.document_ids]
-        )
-
-        not_ready = [doc.original_name for doc in docs if doc.status != "ready"]
-        if not_ready:
-            raise ValidationException(
-                f"Some documents are still processing: {', '.join(not_ready)}. Please wait."
-            )
-
-        for doc in docs:
-            doc.last_accessed_at = datetime.now(timezone.utc)
-        db.commit()
+    scope_doc_id, scope_doc_ids = _normalize_chat_document_scope(
+        payload.document_id, payload.document_ids
+    )
+    authorized_document_ids = _validate_ready_owned_scope(
+        db, user_id, scope_doc_id, scope_doc_ids
+    )
+    chat_filters = _validate_chat_filters(payload.filters)
 
     started_at = time.perf_counter()
 
@@ -1357,22 +1417,24 @@ def ask_question_stream(
     # History before current user turn
     chat_history = _load_prompt_chat_history(db, user_id, session_id)
 
-    cache_doc_key = str(payload.document_id or "")
-    if payload.document_ids:
-        cache_doc_key = "multi:" + ",".join(sorted(payload.document_ids))
+    cache_doc_key = str(scope_doc_id or "")
+    if scope_doc_ids:
+        cache_doc_key = "multi:" + ",".join(sorted(scope_doc_ids))
+    if chat_filters:
+        cache_doc_key = f"{cache_doc_key}|f:{json.dumps(chat_filters, sort_keys=True)}"
 
     attach_meta = None
-    if payload.document_ids:
+    if scope_doc_ids:
         attach_docs = (
             db.query(Document)
-            .filter(Document.id.in_(payload.document_ids), Document.user_id == user_id)
+            .filter(Document.id.in_(scope_doc_ids), Document.user_id == user_id)
             .all()
         )
         attach_meta = _attachments_from_docs(attach_docs)
-    elif payload.document_id:
+    elif scope_doc_id:
         one = (
             db.query(Document)
-            .filter(Document.id == payload.document_id, Document.user_id == user_id)
+            .filter(Document.id == scope_doc_id, Document.user_id == user_id)
             .first()
         )
         if one:
@@ -1380,7 +1442,7 @@ def ask_question_stream(
     user_sources = (
         _enriched_sources_payload([], attachments=attach_meta) if attach_meta else None
     )
-    msg_doc_id = _message_document_fk(payload.document_id, payload.document_ids)
+    msg_doc_id = _message_document_fk(scope_doc_id, scope_doc_ids)
 
     # Save user message immediately (survives stream failures / disconnects)
     try:
@@ -1510,12 +1572,14 @@ def ask_question_stream(
             answer_stream = generate_answer_stream(
                 question=payload.question,
                 user_id=user_id,
-                document_id=None if payload.document_ids else payload.document_id,
-                document_ids=payload.document_ids,
+                document_id=scope_doc_id,
+                document_ids=scope_doc_ids,
                 top_k=payload.top_k,
                 chat_history=chat_history,
                 llm_provider=payload.llm_provider,
                 session_id=str(session_id),
+                filters=chat_filters,
+                authorized_document_ids=authorized_document_ids or None,
             )
             while True:
                 _rebind_trace()

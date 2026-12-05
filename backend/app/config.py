@@ -295,6 +295,11 @@ class Settings(BaseSettings):
     # ── Hybrid Search / RRF ───────────────────────────────
     USE_HYBRID_SEARCH: bool = True   # set to False to fall back to vector-only
     RRF_K: int = 60                  # RRF rank constant; 60 is the standard default
+    # HyDE: embed a hypothetical document for dense search only (BM25 stays on
+    # the original question). Default off for backward compatibility.
+    HYDE_ENABLED: bool = False
+    HYDE_MAX_TOKENS: int = 256
+    HYDE_TEMPERATURE: float = 0.3
     # Pull neighboring chunks when a hit is a table or references Table N.
     RAG_EXPAND_ADJACENT_CHUNKS: bool = True
     RAG_ADJACENT_CHUNK_WINDOW: int = 1
@@ -416,10 +421,12 @@ class Settings(BaseSettings):
     LANGSMITH_ENDPOINT: str = "https://api.smith.langchain.com"
     LANGSMITH_PROJECT: str = "pdf-assistant-rag"
 
-    # ── Reranker ─────────────────────────────────────────
-    # Set RERANKER_ENABLED=true to enable BGE cross-encoder reranking.
-    RERANKER_ENABLED: bool = False
-    RERANKER_MODEL: str = "BAAI/bge-reranker-v2-m3"
+    # ── Reranker (Amazon Bedrock) ─────────────────────────
+    # Cohere Rerank 3.5 via bedrock-agent-runtime.rerank.
+    # Default on so deploys without .env still use Bedrock Cohere Rerank.
+    # Override with RERANKER_ENABLED=false if IAM lacks bedrock:Rerank.
+    RERANKER_ENABLED: bool = True
+    RERANKER_MODEL: str = "cohere.rerank-v3-5:0"
     # ── Vision / Image captioning ─────────────────────
     VISION_PROVIDER: str | None = None  # e.g. 'openai'
     VISION_MODEL: str | None = None

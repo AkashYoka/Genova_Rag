@@ -71,8 +71,8 @@ fake_vectorstore.query_chunks = lambda query_embedding, user_id, document_id=Non
 fake_vectorstore.get_chunks_by_ids = lambda user_id, chunk_ids: []
 
 if "sentence_transformers" not in sys.modules:
+    # Optional HF embeddings path only (rerank uses Bedrock Cohere).
     fake_sentence_transformers = types.ModuleType("sentence_transformers")
-    fake_sentence_transformers.CrossEncoder = lambda *args, **kwargs: None
     sys.modules["sentence_transformers"] = fake_sentence_transformers
 
 sys.modules["app.rag.vectordb.vectorstore"] = fake_vectorstore

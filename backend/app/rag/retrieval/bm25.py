@@ -19,9 +19,12 @@ import hmac
 import pickle
 import logging
 import re
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, TYPE_CHECKING
 
 from app.config import get_settings
+
+if TYPE_CHECKING:
+    from app.rag.retrieval.metadata_filters import MetadataFilter
 
 _BM25_BLOB_MAGIC = b"BM25HMAC1\n"
 
@@ -228,28 +231,16 @@ def store_bm25_index(chunks: List[Dict[str, Any]], document_id: str, filename: s
     except Exception as e:
         logger.error(f"Failed to store BM25 index for {document_id}: {e}")
 
-def _query_single_index(path: str, tokenized_query: List[str], top_k: int) -> List[Dict[str, Any]]:
-    """Score one pickle; return up to top_k chunks with score > 0.
+def _query_single_index(
+    path: str,
+    tokenized_query: List[str],
+    top_k: int,
+    filters: Optional["MetadataFilter"] = None,
+) -> List[Dict[str, Any]]:
+    """Score one pickle; return up to top_k *eligible* chunks with score > 0.
 
-    Exact example
-    -------------
-    path = get_bm25_path(_EX_USER, _EX_DOC)
-    tokenized_query = tokenize(_EX_Q)
-    scores = bm25.get_scores(tokenized_query)   # one float per chunk in corpus
-    top_indices = sorted(..., reverse=True)[:top_k]
-
-    OUT item (ILLUSTRATIVE scores/order):
-      {
-        "id": "8c57d30c-..._42",
-        "text": "... every 4 weeks ...",
-        "filename": "document.pdf",
-        "document_id": "8c57d30c-...",
-        "page": 9,
-        "score": 5.21,   # RAW BM25 — not 0..1; RRF only uses rank
-      }
-
-    Why raw scores: ``rrf_merge`` uses list position, not magnitude.
-    Missing/corrupt pickle → ``[]``.
+    Metadata eligibility is applied to the full scored corpus *before* the
+    top_k truncation so restricted fields cannot be starved by unrestricted hits.
     """
     if not os.path.exists(path):
         return []
@@ -262,21 +253,25 @@ def _query_single_index(path: str, tokenized_query: List[str], top_k: int) -> Li
     chunks = data["chunks"]
 
     scores = bm25.get_scores(tokenized_query)
-    
-    # Get top_k indices sorted by score
-    top_indices = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)[:top_k]
+
+    from app.rag.retrieval.metadata_filters import chunk_matches
+
+    eligible = [
+        i
+        for i in range(len(chunks))
+        if chunk_matches(chunks[i], filters)
+    ]
+    top_indices = sorted(eligible, key=lambda i: scores[i], reverse=True)[:top_k]
 
     results = []
     for i in top_indices:
         if scores[i] > 0:
             chunk = chunks[i].copy()
-            # Normalize BM25 score to 0-1 range roughly, or just keep raw.
-            # BM25 scores are usually > 0, often 1-10.
-            # We keep the raw score for now, RRF will handle the ranking.
             chunk["score"] = float(scores[i])
             results.append(chunk)
 
     return results
+
 
 def query_bm25(
     query: str,
@@ -284,63 +279,55 @@ def query_bm25(
     document_id: Optional[str] = None,
     document_ids: Optional[List[str]] = None,
     top_k: int = 10,
+    filters: Optional["MetadataFilter"] = None,
 ) -> List[Dict[str, Any]]:
-    """Keyword search scoped like vectorstore filters.
+    """Keyword search scoped like vectorstore filters (+ optional metadata filter).
 
-    Branches (exact):
-      1) document_id set → one pickle via get_bm25_path
-      2) document_ids set → query each, merge, sort by score, [:top_k]
-      3) neither → glob all ``*.pkl`` for user, merge, sort, [:top_k]
-      BM25Okapi is None → ``[]``
-
-    Exact ask example (hybrid retrieve)
-    -----------------------------------
-    IN from retriever:
-      query = _EX_Q  (or a rewrite variant)
-      user_id = _EX_USER
-      document_id = _EX_DOC
-      top_k = 20  (TOP_K_RETRIEVAL)
-
-    Ops:
-      tokenized_query = tokenize(query)
-      return _query_single_index(get_bm25_path(user_id, document_id), tokenized_query, 20)
-
-    OUT: up to 20 dicts sorted by raw BM25 score (ILLUSTRATIVE ordering favors
-    chunks containing table/schedule tokens from the query)
-
-    Vs vector search: BM25 needs shared tokens; "urticaria schedule" without
-    related synonyms may rank lower even if semantically related.
-
-    Next: rrf_merge(vector_results, bm25_results, k=60).
+    Document scope (pickle selection) comes from ``document_id`` / ``document_ids``
+    or from ``filters.document_ids``. Chunk-level metadata is applied inside each
+    pickle *before* top_k.
     """
     if BM25Okapi is None:
         return []
 
     tokenized_query = tokenize(query)
-    
-    if document_id:
-        path = get_bm25_path(user_id, document_id)
-        return _query_single_index(path, tokenized_query, top_k)
-    
-    if document_ids:
+
+    # Prefer explicit document args; fall back to filter document scope.
+    effective_id = document_id
+    effective_ids = document_ids
+    if filters is not None and filters.document_ids is not None:
+        if not effective_id and not effective_ids:
+            if len(filters.document_ids) == 1:
+                effective_id = filters.document_ids[0]
+            else:
+                effective_ids = list(filters.document_ids)
+        elif filters.document_ids == []:
+            return []
+
+    if effective_id:
+        path = get_bm25_path(user_id, effective_id)
+        return _query_single_index(path, tokenized_query, top_k, filters=filters)
+
+    if effective_ids is not None:
+        if not effective_ids:
+            return []
         all_results = []
-        for doc_id in document_ids:
+        for doc_id in effective_ids:
             path = get_bm25_path(user_id, doc_id)
             if os.path.exists(path):
-                results = _query_single_index(path, tokenized_query, top_k)
+                results = _query_single_index(
+                    path, tokenized_query, top_k, filters=filters
+                )
                 all_results.extend(results)
         all_results.sort(key=lambda x: x["score"], reverse=True)
         return all_results[:top_k]
-    
-    # If no document_id and no document_ids, query all documents for this user
+
     user_dir = get_bm25_dir(user_id)
     all_results = []
-    
     for path in glob.glob(os.path.join(user_dir, "*.pkl")):
-        results = _query_single_index(path, tokenized_query, top_k)
+        results = _query_single_index(path, tokenized_query, top_k, filters=filters)
         all_results.extend(results)
-        
-    # Sort all results by score and take top_k
+
     all_results.sort(key=lambda x: x["score"], reverse=True)
     return all_results[:top_k]
 

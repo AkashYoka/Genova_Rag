@@ -54,6 +54,68 @@ def test_chroma_retry_resets_client_on_error_finding_id(monkeypatch):
             sys.modules["app.rag.vectordb.vectorstore"] = fake
 
 
+def test_chroma_retry_resets_client_on_failed_segments(monkeypatch):
+    vs, fake = _import_real_vectorstore()
+    try:
+        resets = []
+
+        def _fake_reset(*, reason: str = "") -> None:
+            resets.append(reason)
+
+        monkeypatch.setattr(vs, "reset_chroma_client", _fake_reset)
+        monkeypatch.setattr(vs, "_CHROMA_MAX_ATTEMPTS", 3)
+        monkeypatch.setattr(vs, "_CHROMA_RETRY_BASE_SEC", 0.0)
+        monkeypatch.setattr(vs, "_CHROMA_FINDING_ID_RETRY_BASE_SEC", 0.0)
+
+        calls = {"n": 0}
+
+        def _fn():
+            calls["n"] += 1
+            if calls["n"] < 2:
+                raise Exception(
+                    "Error in compaction: Error getting collection with segments: "
+                    "Failed to get segments"
+                )
+            return "ok"
+
+        class _NullCtx:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(vs, "_chroma_exclusive", lambda: _NullCtx())
+
+        assert vs._chroma_retry("get_or_create_collection", _fn) == "ok"
+        assert len(resets) == 1
+        assert calls["n"] == 2
+        assert vs._is_chroma_segment_error(
+            Exception("Error getting collection with segments: Failed to get segments")
+        )
+    finally:
+        if fake is not None:
+            sys.modules["app.rag.vectordb.vectorstore"] = fake
+
+
+def test_chroma_exclusive_is_reentrant(monkeypatch, tmp_path):
+    vs, fake = _import_real_vectorstore()
+    try:
+        monkeypatch.setattr(vs.settings, "CHROMA_PERSIST_DIR", str(tmp_path))
+        vs._chroma_exclusive_depth = 0
+        seen = []
+        with vs._chroma_exclusive():
+            seen.append(vs._chroma_exclusive_depth)
+            with vs._chroma_exclusive():
+                seen.append(vs._chroma_exclusive_depth)
+            seen.append(vs._chroma_exclusive_depth)
+        assert seen == [1, 2, 1]
+        assert vs._chroma_exclusive_depth == 0
+    finally:
+        if fake is not None:
+            sys.modules["app.rag.vectordb.vectorstore"] = fake
+
+
 def test_reset_chroma_client_clears_handle(monkeypatch):
     vs, fake = _import_real_vectorstore()
     try:

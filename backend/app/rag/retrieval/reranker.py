@@ -1,75 +1,84 @@
 """
-Cross-encoder reranker (BAAI/bge-reranker-v2-m3).
+Bedrock Cohere Rerank 3.5 (``cohere.rerank-v3-5:0``).
 
 Verified config (config.py):
-  RERANKER_ENABLED = False   # default — get_reranker() returns None
-  RERANKER_MODEL   = "BAAI/bge-reranker-v2-m3"
-  TOP_K_RERANK     = 8       # applied by retriever when calling rerank
+  RERANKER_ENABLED = True
+  RERANKER_MODEL   = "cohere.rerank-v3-5:0"
+  TOP_K_RERANK     = 8
+  BEDROCK_REGION   = "us-east-1"  (Cohere Rerank is available here)
 
-When disabled (default Ollama setup), ``retriever.retrieve`` sorts by RRF
-``score`` and slices ``[:TOP_K_RERANK]`` — this file is not invoked.
+When disabled, ``retriever.retrieve`` sorts by RRF ``score`` and slices
+``[:TOP_K_RERANK]`` — this file is not invoked.
 
-Common example question:
-  "According to the schedule table, what value applies for the
-   stated parameters?"
+Uses the Bedrock Agent Runtime ``rerank`` API (not InvokeModel).
 """
 
+from __future__ import annotations
+
 import logging
-from typing import List, Dict, Any, Optional, TYPE_CHECKING
+from typing import Any, Dict, List, Optional
 
 from app.config import get_settings
 
-if TYPE_CHECKING:
-    from sentence_transformers import CrossEncoder
-
 logger = logging.getLogger(__name__)
 
-_EX_Q = (
-    "According to the schedule table, what value applies for the "
-    "stated parameters?"
-)
+# Cohere Rerank counts query+doc toward ~512 tokens; keep chunk text bounded.
+_MAX_DOC_CHARS = 2000
 
 
-# ── Reranker Class ─────────────────────────────────────
+def _region() -> str:
+    settings = get_settings()
+    return (getattr(settings, "BEDROCK_REGION", None) or "us-east-1").strip() or "us-east-1"
+
+
+def _model_id(model_name: Optional[str] = None) -> str:
+    settings = get_settings()
+    raw = (model_name or getattr(settings, "RERANKER_MODEL", "") or "").strip()
+    return raw or "cohere.rerank-v3-5:0"
+
+
+def _model_arn(model_id: str, region: str) -> str:
+    if model_id.startswith("arn:"):
+        return model_id
+    return f"arn:aws:bedrock:{region}::foundation-model/{model_id}"
+
+
+def _create_agent_runtime_client(region: str) -> Any:
+    try:
+        import boto3
+    except ImportError as exc:
+        raise RuntimeError(
+            "boto3 is required for Bedrock rerank. Install with: pip install boto3"
+        ) from exc
+    # Same auth path as Nova: bearer token when set, else IAM/task role.
+    try:
+        from app.rag.llm.bedrock_client import _optional_bearer_token
+
+        _optional_bearer_token()
+    except Exception:
+        pass
+    return boto3.client("bedrock-agent-runtime", region_name=region)
+
+
 class Reranker:
-    """Lazy CrossEncoder wrapper used only when RERANKER_ENABLED is true."""
+    """Bedrock Cohere Rerank wrapper used when ``RERANKER_ENABLED`` is true."""
 
     def __init__(self, model_name: Optional[str] = None, device: Optional[str] = None):
-        """Store model id; do not load weights yet.
+        # ``device`` kept for call-site compatibility; unused for Bedrock.
+        _ = device
+        self.model_name = _model_id(model_name)
+        self.region = _region()
+        self._client: Any = None
 
-        Exact example
-        -------------
-        Reranker() → model_name="BAAI/bge-reranker-v2-m3", _model=None
-        """
-        settings = get_settings()
-        self.model_name = model_name or settings.RERANKER_MODEL
-        self.device = device
-        self._model: Optional["CrossEncoder"] = None
-
-    def _load_model(self) -> "CrossEncoder":
-        """First-use load of sentence_transformers.CrossEncoder(max_length=512).
-
-        Exact example
-        -------------
-        First rerank() call → log "Loading reranker: BAAI/bge-reranker-v2-m3"
-        → self._model = CrossEncoder(...); subsequent calls reuse it.
-        """
-        if self._model is None:
-            try:
-                from sentence_transformers import CrossEncoder
-            except ImportError as exc:
-                raise ImportError(
-                    "sentence-transformers is required when RERANKER_ENABLED=true. "
-                    "Install with: pip install -r backend/requirements-dev.txt"
-                ) from exc
-            logger.info(f"Loading reranker: {self.model_name}")
-            self._model = CrossEncoder(
+    def _get_client(self) -> Any:
+        if self._client is None:
+            logger.info(
+                "Initializing Bedrock reranker %s in %s",
                 self.model_name,
-                max_length=512,
-                device=self.device
+                self.region,
             )
-            logger.info("Reranker loaded successfully")
-        return self._model
+            self._client = _create_agent_runtime_client(self.region)
+        return self._client
 
     def rerank(
         self,
@@ -78,113 +87,98 @@ class Reranker:
         top_k: int = 5,
         text_key: str = "text",
     ) -> List[Dict[str, Any]]:
-        """Score (query, doc[text]) pairs; return top_k docs with ``rerank_score``.
+        """Score documents via Bedrock Rerank; return top_k with ``rerank_score``.
 
-        Exact call from retriever.py (when get_reranker() is not None)
-        --------------------------------------------------------------
-        top_chunks = reranker.rerank(
-            query=query,              # ORIGINAL user question (not a rewrite)
-            documents=candidates,     # deduped hybrid candidates
-            top_k=settings.TOP_K_RERANK,  # 8
-        )
-
-        Exact example of pairs (ILLUSTRATIVE documents)
-        -----------------------------------------------
-        query = _EX_Q
-        documents = [
-          {"text": "... schedule ... every 4 weeks ...", "page": 9, "score": 0.031},
-          {"text": "... schedule table ...", "page": 5, "score": 0.028},
-        ]
-        pairs = [
-          (_EX_Q, documents[0]["text"]),
-          (_EX_Q, documents[1]["text"]),
-        ]
-        scores = model.predict(pairs)   # ILLUSTRATIVE e.g. [0.91, 0.22]
-        sort descending → keep top_k
-        each kept doc gets doc["rerank_score"] = float(score)
-
-        Empty documents → ``[]``.
-
-        Next in retrieve: confidence = (rerank_score / max) * 100; score replaced
-        by rounded rerank_score; key ``rerank_score`` deleted.
+        Requests scores for all candidates (for NDCG of stage-1 order), then
+        returns the top_k by relevanceScore.
         """
         if not documents:
             return []
 
-        model = self._load_model()
+        texts: List[str] = []
+        for doc in documents:
+            raw = doc.get(text_key) if isinstance(doc, dict) else None
+            text = str(raw or "").strip()
+            if len(text) > _MAX_DOC_CHARS:
+                text = text[:_MAX_DOC_CHARS]
+            texts.append(text or " ")
 
-        # Prepare query-document pairs
-        pairs = [(query, doc[text_key]) for doc in documents]
+        sources = [
+            {
+                "type": "INLINE",
+                "inlineDocumentSource": {
+                    "type": "TEXT",
+                    "textDocument": {"text": text},
+                },
+            }
+            for text in texts
+        ]
 
-        # Get relevance scores
-        scores = model.predict(pairs)
+        # Score every candidate so NDCG@10 can use independent relevance labels.
+        number_of_results = max(1, min(len(documents), 1000))
+        client = self._get_client()
+        model_arn = _model_arn(self.model_name, self.region)
 
-        # Pair scores with documents and sort in descending order
-        scored = list(zip(scores, documents))
-        scored.sort(key=lambda x: x[0], reverse=True)
+        try:
+            response = client.rerank(
+                queries=[{"type": "TEXT", "textQuery": {"text": query}}],
+                sources=sources,
+                rerankingConfiguration={
+                    "type": "BEDROCK_RERANKING_MODEL",
+                    "bedrockRerankingConfiguration": {
+                        "numberOfResults": number_of_results,
+                        "modelConfiguration": {"modelArn": model_arn},
+                    },
+                },
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Bedrock Cohere rerank failed ({self.model_name}): {exc}"
+            ) from exc
 
-        # Return top_k documents
-        reranked = [doc for _, doc in scored[:top_k]]
+        results = list(response.get("results") or [])
+        # Attach scores to all returned indices; unscored docs keep 0.
+        for doc in documents:
+            doc["rerank_score"] = 0.0
 
-        # Attach rerank_score to each returned document
-        for (score, doc) in scored:
-            if doc in reranked:
-                doc["rerank_score"] = float(score)
+        scored_pairs: List[tuple[float, Dict[str, Any]]] = []
+        for item in results:
+            try:
+                idx = int(item.get("index"))
+                score = float(item.get("relevanceScore") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if idx < 0 or idx >= len(documents):
+                continue
+            documents[idx]["rerank_score"] = score
+            scored_pairs.append((score, documents[idx]))
 
-        return reranked
+        if not scored_pairs:
+            # API returned nothing usable — fall back to original order slice.
+            logger.warning("Bedrock rerank returned no scored results; using input order")
+            return documents[: max(1, int(top_k))]
+
+        scored_pairs.sort(key=lambda x: x[0], reverse=True)
+        return [doc for _, doc in scored_pairs[: max(1, int(top_k))]]
 
 
 _reranker_instance: Optional[Reranker] = None
 
+
 def get_reranker(model_name: Optional[str] = None) -> Optional[Reranker]:
-    """Return singleton Reranker, or None when RERANKER_ENABLED is false.
-
-    Exact behavior (verified default)
-    ---------------------------------
-    settings.RERANKER_ENABLED == False
-      → return None immediately (no model download)
-
-    If enabled:
-      first call creates Reranker(model_name=...); later calls reuse it.
-
-    Exact retrieve branch when None (default)
-    -----------------------------------------
-    candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
-    top_chunks = candidates[:settings.TOP_K_RERANK]  # 8
-
-    There is no try/except around get_reranker itself; disable is the soft
-    "fallback". Load/predict failures would raise if enabled.
-    """
+    """Return singleton Bedrock Reranker, or None when ``RERANKER_ENABLED`` is false."""
     global _reranker_instance
     settings = get_settings()
     if not getattr(settings, "RERANKER_ENABLED", False):
         return None
     if _reranker_instance is None:
         _reranker_instance = Reranker(model_name=model_name)
+    elif model_name and _reranker_instance.model_name != _model_id(model_name):
+        _reranker_instance = Reranker(model_name=model_name)
     return _reranker_instance
 
 
-# =============================================================================
-# PIPELINE FLOW WITH EXACT EXAMPLE
-# =============================================================================
-#
-# A. Gate
-#    get_reranker()
-#      RERANKER_ENABLED False (VERIFIED default) → None → skip this file
-#      True → Reranker.rerank(_EX_Q, candidates, top_k=8)
-#
-# B. When enabled — pairs and ordering
-#    pairs[i] = (original_question, candidates[i]["text"])
-#    model.predict(pairs) → scores
-#    sort by score desc → [:8] → attach rerank_score
-#
-# C. Before → after (enabled)
-#    BEFORE: hybrid candidates ordered by RRF score
-#    AFTER:  ≤8 chunks ordered by cross-encoder relevance
-#
-# D. When disabled (actual default path for this repo)
-#    Input candidates → sort by score → slice 8 → confidence normalisation
-#    in retriever.retrieve (no CrossEncoder call)
-#
-# Next: agent._sources_from_chunks / _format_context
-# =============================================================================
+def reset_reranker_for_tests() -> None:
+    """Clear the process singleton (unit tests)."""
+    global _reranker_instance
+    _reranker_instance = None
