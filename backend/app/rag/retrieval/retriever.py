@@ -19,6 +19,8 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from typing import List, Dict, Any, Optional, Sequence, Set, Tuple
 
 from app.config import get_settings
@@ -30,6 +32,20 @@ from app.rag.retrieval.reranker import get_reranker
 logger = logging.getLogger(__name__)
 settings = get_settings()
 MAX_QUERY_VARIANTS = 4
+
+# Last retrieve() stage timings (ms) for latency benches / traces.
+_retrieve_timings: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
+    "retrieve_timings", default=None
+)
+
+
+def get_last_retrieve_timings() -> Optional[Dict[str, Any]]:
+    """Return stage timings from the most recent ``retrieve`` in this context."""
+    return _retrieve_timings.get()
+
+
+def _ms_since(t0: float) -> float:
+    return round((time.perf_counter() - t0) * 1000.0, 2)
 
 
 def _exclude_soft_deleted_chunks(
@@ -440,7 +456,7 @@ def _dedupe_queries(queries: List[str]) -> List[str]:
 
 
 def _merge_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Dedupe across query variants; key = document_id|page|text[:200]; keep max score.
+    """Dedupe across query variants; prefer chunk id, else doc|page|text[:200].
 
     Exact example
     -------------
@@ -449,15 +465,100 @@ def _merge_candidates(candidates: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     merged: Dict[str, Dict[str, Any]] = {}
     for candidate in candidates:
         candidate_copy = dict(candidate)
-        key = "|".join([
-            str(candidate_copy.get("document_id", "")),
-            str(candidate_copy.get("page", "")),
-            str(candidate_copy.get("text", ""))[:200],
-        ])
+        cid = candidate_copy.get("id") or candidate_copy.get("chunk_id")
+        if cid:
+            key = f"id:{cid}"
+        else:
+            key = "|".join(
+                [
+                    str(candidate_copy.get("document_id", "")),
+                    str(candidate_copy.get("page", "")),
+                    str(candidate_copy.get("text", ""))[:200],
+                ]
+            )
         existing = merged.get(key)
         if existing is None or candidate_copy.get("score", 0) > existing.get("score", 0):
             merged[key] = candidate_copy
     return list(merged.values())
+
+
+def _text_fingerprint(text: str, *, chars: int = 160) -> str:
+    """Normalize prose for near-duplicate detection across similar PDFs."""
+    normalized = re.sub(r"\s+", " ", (text or "").strip().lower())
+    normalized = re.sub(r"[^\w\s]", "", normalized)
+    return normalized[: max(32, int(chars or 160))]
+
+
+def _diversify_cross_doc(
+    chunks: List[Dict[str, Any]],
+    *,
+    final_k: int,
+    max_per_document: int = 3,
+    dedupe_chars: int = 160,
+    enabled: bool = True,
+) -> List[Dict[str, Any]]:
+    """Keep high-score hits while limiting near-dups and per-document crowding.
+
+    Runs after cross-encoder rerank (or score sort) so relevance order is
+    preserved while whole-corpus boilerplate cannot fill the entire context.
+    """
+    if not chunks or final_k <= 0:
+        return []
+    ordered = sorted(
+        chunks,
+        key=lambda x: float(x.get("rerank_score", x.get("score", 0)) or 0),
+        reverse=True,
+    )
+    if not enabled:
+        return ordered[:final_k]
+
+    selected: List[Dict[str, Any]] = []
+    seen_ids: set = set()
+    seen_fps: set = set()
+    per_doc: Dict[str, int] = {}
+    max_per = max(1, int(max_per_document or 1))
+
+    for chunk in ordered:
+        if len(selected) >= final_k:
+            break
+        cid = chunk.get("id")
+        if cid is not None and cid in seen_ids:
+            continue
+        doc_id = str(chunk.get("document_id") or "")
+        if doc_id and per_doc.get(doc_id, 0) >= max_per:
+            continue
+        fp = _text_fingerprint(
+            str(chunk.get("text") or ""), chars=dedupe_chars
+        )
+        if fp and fp in seen_fps:
+            continue
+        selected.append(chunk)
+        if cid is not None:
+            seen_ids.add(cid)
+        if fp:
+            seen_fps.add(fp)
+        if doc_id:
+            per_doc[doc_id] = per_doc.get(doc_id, 0) + 1
+
+    # If diversity caps left slots empty, fill by score but still skip near-dups.
+    if len(selected) < final_k:
+        for chunk in ordered:
+            if len(selected) >= final_k:
+                break
+            cid = chunk.get("id")
+            if cid is not None and cid in seen_ids:
+                continue
+            fp = _text_fingerprint(
+                str(chunk.get("text") or ""), chars=dedupe_chars
+            )
+            if fp and fp in seen_fps:
+                continue
+            selected.append(chunk)
+            if cid is not None:
+                seen_ids.add(cid)
+            if fp:
+                seen_fps.add(fp)
+    return selected
 
 
 def _chunk_index_from_id(chunk_id: Any) -> Optional[int]:
@@ -1079,7 +1180,7 @@ def _expand_adjacent_chunks(
 
 @trace_function(
     "retrieve",
-    metadata_factory=lambda query, user_id, document_id=None, document_ids=None, top_k=None: {
+    metadata_factory=lambda query, user_id, document_id=None, document_ids=None, top_k=None, **_kwargs: {
         "user_id": user_id,
         "document_id": document_id,
         "embedding_model": settings.EMBEDDING_MODEL,
@@ -1144,7 +1245,7 @@ def retrieve(
         logger.info("Metadata filter document intersection empty — returning []")
         return []
 
-    # Multi-attach: retrieve per document so one dominant PDF cannot crowd out others.
+    # Multi-attach: fair-merge for modest N; large N uses one filtered hybrid pass.
     unique_ids: List[str] = []
     if document_ids and not document_id:
         seen = set()
@@ -1154,9 +1255,13 @@ def retrieve(
                 seen.add(doc_id)
                 unique_ids.append(doc_id)
 
-    if len(unique_ids) > 1:
+    fair_merge_max = int(
+        getattr(settings, "MULTI_ATTACH_FAIR_MERGE_MAX_DOCS", 20) or 20
+    )
+    if len(unique_ids) > 1 and len(unique_ids) <= fair_merge_max:
         final_cap = settings.TOP_K_RERANK
-        per_doc_k = max(2, (final_cap + len(unique_ids) - 1) // len(unique_ids))
+        # Floor at 3 so long docs still contribute more than a single snippet.
+        per_doc_k = max(3, (final_cap + len(unique_ids) - 1) // len(unique_ids))
         pooled: List[Dict[str, Any]] = []
         # Drop document scope from the child filter; each call sets document_id.
         child_filter = resolved.clone(document_ids=None) if isinstance(resolved, MetadataFilter) else resolved
@@ -1218,6 +1323,20 @@ def retrieve(
             selected.append(chunk)
             seen_ids.add(cid)
 
+        selected = _diversify_cross_doc(
+            selected,
+            final_k=final_cap,
+            max_per_document=int(
+                getattr(settings, "RAG_MAX_CHUNKS_PER_DOCUMENT", 3) or 3
+            ),
+            dedupe_chars=int(
+                getattr(settings, "RAG_CROSS_DOC_DEDUP_CHARS", 160) or 160
+            ),
+            enabled=bool(
+                getattr(settings, "RAG_CROSS_DOC_DEDUP_ENABLED", True)
+            ),
+        )
+
         if selected:
             max_score = max(
                 chunk.get("rerank_score", chunk.get("score", 0)) for chunk in selected
@@ -1243,16 +1362,97 @@ def retrieve(
         )
         return selected
 
+    if len(unique_ids) > fair_merge_max:
+        # Hundreds of attached docs: per-doc retrieve collapses to k≈2 and is
+        # O(N) expensive. One hybrid pass with Chroma $in / multi-pickle BM25.
+        logger.info(
+            "Multi-attach N=%d > %d — using single filtered hybrid pass",
+            len(unique_ids),
+            fair_merge_max,
+        )
+        document_id = None
+        document_ids = unique_ids
+
     # Stage 1 always gathers a wide candidate pool. ``top_k`` only controls the
     # final slice after boost/rerank (agent typically passes TOP_K_RERANK=8).
-    stage1_top_k = max(int(settings.TOP_K_RETRIEVAL or 20), int(top_k or 0))
+    stage1_top_k = max(int(settings.TOP_K_RETRIEVAL or 40), int(top_k or 0))
+    timings: Dict[str, Any] = {
+        "scope": (
+            "single_doc"
+            if document_id and not document_ids
+            else ("multi_doc" if document_ids else "whole_corpus")
+        ),
+        "document_id": document_id,
+        "document_ids_count": len(document_ids or []) if document_ids else 0,
+        "stages_ms": {},
+    }
+    retrieve_t0 = time.perf_counter()
+    parallel_hybrid = bool(getattr(settings, "RETRIEVAL_PARALLEL_HYBRID", True))
+
+    def _run_chroma(query_embedding: List[float]) -> List[Dict[str, Any]]:
+        try:
+            return query_chunks(
+                query_embedding=query_embedding,
+                user_id=user_id,
+                document_id=document_id,
+                document_ids=document_ids,
+                top_k=stage1_top_k,
+                filters=resolved,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Vector retrieval failed, continuing without dense hits: %s",
+                exc,
+            )
+            return []
+
+    def _run_bm25(search_query: str) -> List[Dict[str, Any]]:
+        try:
+            from app.rag.retrieval.bm25 import query_bm25
+
+            return query_bm25(
+                query=search_query,
+                user_id=user_id,
+                document_id=document_id,
+                document_ids=document_ids,
+                top_k=stage1_top_k,
+                filters=resolved,
+            )
+        except Exception as exc:
+            logger.warning("BM25 retrieval failed, using vector-only: %s", exc)
+            return []
+
+    def _hybrid_pair(
+        query_embedding: List[float],
+        bm25_query: str,
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, float]]:
+        """Run Chroma + BM25 (optionally overlapped) and return both lists."""
+        stage_ms: Dict[str, float] = {}
+        if settings.USE_HYBRID_SEARCH and parallel_hybrid:
+            t_pair = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                fut_v = pool.submit(_run_chroma, query_embedding)
+                fut_b = pool.submit(_run_bm25, bm25_query)
+                vector_results = fut_v.result()
+                bm25_results = fut_b.result()
+            stage_ms["chroma_bm25_parallel_ms"] = _ms_since(t_pair)
+            return vector_results, bm25_results, stage_ms
+
+        t_v = time.perf_counter()
+        vector_results = _run_chroma(query_embedding)
+        stage_ms["chroma_ms"] = _ms_since(t_v)
+        bm25_results: List[Dict[str, Any]] = []
+        if settings.USE_HYBRID_SEARCH:
+            t_b = time.perf_counter()
+            bm25_results = _run_bm25(bm25_query)
+            stage_ms["bm25_ms"] = _ms_since(t_b)
+        return vector_results, bm25_results, stage_ms
 
     def _stage1_for_queries(search_queries: List[str]) -> List[Dict[str, Any]]:
         from app.rag.retrieval.hyde import dense_embedding_for_query, hyde_enabled
 
         # ── HyDE path: one dense vector from hypo doc; BM25 on original query ─
         if hyde_enabled():
-            pool: List[Dict[str, Any]] = []
             try:
                 query_vector, hypo_text = dense_embedding_for_query(query)
                 if hypo_text:
@@ -1263,40 +1463,20 @@ def retrieve(
                         record_rewrites([f"[hyde] {hypo_text[:500]}"])
                     except Exception:
                         pass
-                vector_results = query_chunks(
-                    query_embedding=query_vector,
-                    user_id=user_id,
-                    document_id=document_id,
-                    document_ids=document_ids,
-                    top_k=stage1_top_k,
-                    filters=resolved,
-                )
             except Exception as exc:
                 logger.warning(
                     "HyDE/vector retrieval failed, continuing without dense hits: %s",
                     exc,
                 )
-                vector_results = []
+                query_vector = embed_query(query)
 
-            bm25_results: List[Dict[str, Any]] = []
-            if settings.USE_HYBRID_SEARCH:
-                try:
-                    from app.rag.retrieval.bm25 import query_bm25
-
-                    # Requirement: BM25 always uses the original user question.
-                    bm25_results = query_bm25(
-                        query=query,
-                        user_id=user_id,
-                        document_id=document_id,
-                        document_ids=document_ids,
-                        top_k=stage1_top_k,
-                        filters=resolved,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "BM25 retrieval failed, using vector-only: %s", exc
-                    )
-                    bm25_results = []
+            vector_results, bm25_results, pair_ms = _hybrid_pair(
+                query_vector, query
+            )
+            for k, v in pair_ms.items():
+                timings["stages_ms"][k] = (
+                    float(timings["stages_ms"].get(k, 0.0)) + float(v)
+                )
 
             if not vector_results and not bm25_results:
                 return []
@@ -1314,41 +1494,21 @@ def retrieve(
         # ── Default path: multi-query dense + BM25 per variant ───────────────
         pool = []
         for search_query in search_queries:
+            t_embed = time.perf_counter()
             query_vector = embed_query(search_query)
-            try:
-                vector_results = query_chunks(
-                    query_embedding=query_vector,
-                    user_id=user_id,
-                    document_id=document_id,
-                    document_ids=document_ids,
-                    top_k=stage1_top_k,
-                    filters=resolved,
-                )
-            except Exception as exc:
-                # Chroma SQLite/HNSW faults after concurrent ingest should not
-                # abort the whole ask — degrade to BM25 / empty vector hits.
-                logger.warning(
-                    "Vector retrieval failed, continuing without dense hits: %s",
-                    exc,
-                )
-                vector_results = []
-            if settings.USE_HYBRID_SEARCH:
-                try:
-                    from app.rag.retrieval.bm25 import query_bm25
+            timings["stages_ms"]["embed_ms"] = float(
+                timings["stages_ms"].get("embed_ms", 0.0)
+            ) + _ms_since(t_embed)
 
-                    bm25_results = query_bm25(
-                        query=search_query,
-                        user_id=user_id,
-                        document_id=document_id,
-                        document_ids=document_ids,
-                        top_k=stage1_top_k,
-                        filters=resolved,
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "BM25 retrieval failed, using vector-only: %s", exc
-                    )
-                    bm25_results = []
+            vector_results, bm25_results, pair_ms = _hybrid_pair(
+                query_vector, search_query
+            )
+            for k, v in pair_ms.items():
+                timings["stages_ms"][k] = (
+                    float(timings["stages_ms"].get(k, 0.0)) + float(v)
+                )
+
+            if settings.USE_HYBRID_SEARCH:
                 if not vector_results and not bm25_results:
                     continue
                 merged = rrf_merge(
@@ -1389,45 +1549,104 @@ def retrieve(
     except Exception:
         pass
 
+    t_stage1 = time.perf_counter()
     all_candidates = _stage1_for_queries(search_queries)
+    timings["stages_ms"]["stage1_total_ms"] = _ms_since(t_stage1)
     if not all_candidates:
+        timings["total_ms"] = _ms_since(retrieve_t0)
+        _retrieve_timings.set(timings)
         return []
 
     candidates = _merge_candidates(all_candidates)
 
-    # Low-confidence fallback: invoke LLM rewrite only when top-1 RRF is weak.
-    # RRF scores with k=60 live in ~0.015–0.033 (1/(60+rank)), not cosine 0–1.
+    # Low-confidence fallback: HyDE dense pass and/or LLM rewrite when top-1 RRF
+    # is weak. RRF with k=60 ≈ 0.0125–0.033; single-list rank-1 ≈ 0.0164.
     rewrite_threshold = float(
-        getattr(settings, "TABLE_RAG_REWRITE_FALLBACK_THRESHOLD", 0.018) or 0.018
+        getattr(settings, "TABLE_RAG_REWRITE_FALLBACK_THRESHOLD", 0.014) or 0.014
     )
     top1 = max((float(c.get("score") or 0) for c in candidates), default=0.0)
     rewrite_triggered = False
-    if top1 < rewrite_threshold and not getattr(
-        settings, "TABLE_RAG_QUERY_REWRITE_ENABLED", False
-    ):
-        try:
-            expanded = transform_query(query, allow_llm_rewrite=True)
-            new_queries = [q for q in expanded if q not in search_queries]
-            if new_queries:
-                rewrite_triggered = True
-                extra = _stage1_for_queries(new_queries)
-                if extra:
-                    candidates = _merge_candidates(candidates + extra)
-                    search_queries = _dedupe_queries([*search_queries, *new_queries])
+    hyde_fallback_triggered = False
+    if top1 < rewrite_threshold:
+        # Prefer HyDE for vocab mismatch before (or instead of) paraphrase rewrite.
+        skip_hyde_scoped = bool(
+            getattr(settings, "HYDE_SKIP_WHEN_SCOPED", True)
+        ) and bool(document_id) and not document_ids
+        if (
+            bool(getattr(settings, "HYDE_ON_LOW_CONFIDENCE", True))
+            and not bool(getattr(settings, "HYDE_ENABLED", False))
+            and not skip_hyde_scoped
+        ):
+            try:
+                from app.rag.retrieval.hyde import dense_embedding_for_query
+
+                query_vector, hypo_text = dense_embedding_for_query(
+                    query, force=True
+                )
+                if hypo_text:
+                    hyde_fallback_triggered = True
                     try:
                         from app.rag.retrieval.rag_debug import record_rewrites
 
-                        record_rewrites(search_queries)
+                        record_rewrites([f"[hyde_fallback] {hypo_text[:500]}"])
                     except Exception:
                         pass
-        except Exception as exc:
-            logger.warning("Rewrite fallback skipped: %s", exc)
+                vector_results = query_chunks(
+                    query_embedding=query_vector,
+                    user_id=user_id,
+                    document_id=document_id,
+                    document_ids=document_ids,
+                    top_k=stage1_top_k,
+                    filters=resolved,
+                )
+                if vector_results:
+                    # Merge HyDE dense hits with existing RRF pool via a synthetic
+                    # BM25-empty RRF so ranks stay comparable.
+                    fused = rrf_merge(
+                        vector_results=vector_results,
+                        bm25_results=[],
+                        k=settings.RRF_K,
+                    )
+                    for chunk in fused:
+                        chunk["score"] = chunk.pop("rrf_score")
+                    candidates = _merge_candidates(candidates + fused)
+                    top1 = max(
+                        (float(c.get("score") or 0) for c in candidates),
+                        default=top1,
+                    )
+            except Exception as exc:
+                logger.warning("HyDE low-confidence fallback skipped: %s", exc)
+
+        if top1 < rewrite_threshold and not getattr(
+            settings, "TABLE_RAG_QUERY_REWRITE_ENABLED", False
+        ):
+            try:
+                expanded = transform_query(query, allow_llm_rewrite=True)
+                new_queries = [q for q in expanded if q not in search_queries]
+                if new_queries:
+                    rewrite_triggered = True
+                    extra = _stage1_for_queries(new_queries)
+                    if extra:
+                        candidates = _merge_candidates(candidates + extra)
+                        search_queries = _dedupe_queries(
+                            [*search_queries, *new_queries]
+                        )
+                        try:
+                            from app.rag.retrieval.rag_debug import record_rewrites
+
+                            record_rewrites(search_queries)
+                        except Exception:
+                            pass
+            except Exception as exc:
+                logger.warning("Rewrite fallback skipped: %s", exc)
 
     logger.info(
-        "TableRAG rewrite_gate top1_rrf_score=%.6f threshold=%.6f rewrite_triggered=%s",
+        "TableRAG rewrite_gate top1_rrf_score=%.6f threshold=%.6f "
+        "rewrite_triggered=%s hyde_fallback=%s",
         top1,
         rewrite_threshold,
         rewrite_triggered,
+        hyde_fallback_triggered,
     )
     try:
         from app.rag.table_rag.telemetry import record_rewrite_gate
@@ -1441,12 +1660,20 @@ def retrieve(
     for chunk in candidates:
         chunk.setdefault("_top1_rrf_score", top1)
         chunk.setdefault("_rewrite_triggered", rewrite_triggered)
+        chunk.setdefault("_hyde_fallback_triggered", hyde_fallback_triggered)
 
+    t_boost = time.perf_counter()
     candidates = _boost_table_candidates(
         query, candidates, modality=query_modality
     )
     # Collapse card/window hits per table_id before cross-encoder + hydrate.
     candidates = _dedupe_table_hits_by_table_id(candidates)
+    timings["stages_ms"]["table_boost_dedupe_ms"] = _ms_since(t_boost)
+
+    # Soft-delete BEFORE Bedrock so trash docs never consume rerank $ / latency.
+    t_soft = time.perf_counter()
+    candidates = _exclude_soft_deleted_chunks(candidates, user_id)
+    timings["stages_ms"]["soft_delete_filter_ms"] = _ms_since(t_soft)
 
     # ── Stage 2: Cross-encoder reranking ─────────────────────────────────────
     final_k = top_k if top_k is not None else settings.TOP_K_RERANK
@@ -1456,6 +1683,31 @@ def retrieve(
         table_k = int(getattr(settings, "TABLE_RAG_ANSWER_TOP_K", 5) or 5)
         final_k = min(final_k, max(3, table_k))
     reranker = get_reranker()
+
+    # Bound Bedrock payload by RRF score. Adaptive mode may shrink for
+    # strong/scoped hits but never below RERANK_ADAPTIVE_MIN (default 40).
+    rerank_cap = int(getattr(settings, "RERANK_MAX_CANDIDATES", 80) or 80)
+    adaptive_min = int(getattr(settings, "RERANK_ADAPTIVE_MIN", 40) or 40)
+    if bool(getattr(settings, "RERANK_ADAPTIVE_CANDIDATES", True)):
+        adaptive_scoped = int(getattr(settings, "RERANK_ADAPTIVE_SCOPED", 60) or 60)
+        scoped = bool(document_id) and not document_ids
+        strong = float(top1 or 0.0) >= 0.02
+        if scoped and strong:
+            rerank_cap = min(rerank_cap, adaptive_min)
+        elif scoped or strong:
+            rerank_cap = min(rerank_cap, adaptive_scoped)
+    floor = max(final_k * 2, adaptive_min, final_k)
+    effective_cap = max(rerank_cap, floor) if rerank_cap > 0 else floor
+    # Re-apply adaptive ceiling so floor cannot re-inflate past the chosen cap.
+    if bool(getattr(settings, "RERANK_ADAPTIVE_CANDIDATES", True)) and rerank_cap > 0:
+        effective_cap = max(min(effective_cap, rerank_cap), floor)
+    timings["rerank_candidate_cap"] = effective_cap
+    if effective_cap > 0 and len(candidates) > effective_cap:
+        candidates = sorted(
+            candidates,
+            key=lambda x: float(x.get("score") or 0),
+            reverse=True,
+        )[:effective_cap]
 
     # Stage-1 order (pre–Bedrock rerank) for NDCG@10 against rerank scores.
     stage1_ranked_ids = [
@@ -1472,19 +1724,32 @@ def retrieve(
     ndcg_at_10 = None
     rerank_latency_ms: Optional[float] = None
     rerank_error: Optional[str] = None
+    # Ask reranker for a slightly wider pool, then diversify down to final_k so
+    # cross-doc near-duplicates do not monopolize the context window.
+    diversify_enabled = bool(
+        getattr(settings, "RAG_CROSS_DOC_DEDUP_ENABLED", True)
+    )
+    rerank_pool_k = final_k
+    if diversify_enabled:
+        rerank_pool_k = min(
+            len(candidates),
+            max(final_k * 2, final_k + 4),
+        )
+
     if reranker is not None:
         _t_rerank = time.perf_counter()
         try:
             top_chunks = reranker.rerank(
                 query=query,
                 documents=candidates,
-                top_k=final_k,
+                top_k=rerank_pool_k,
+                user_id=user_id,
             )
         except Exception as exc:
             rerank_error = str(exc)[:500]
             logger.warning("Reranker failed, falling back to score sort: %s", exc)
             candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
-            top_chunks = candidates[:final_k]
+            top_chunks = candidates[:rerank_pool_k]
             rerank_enabled = False
         finally:
             rerank_latency_ms = round((time.perf_counter() - _t_rerank) * 1000, 2)
@@ -1508,7 +1773,21 @@ def retrieve(
             ndcg_at_10 = None
     else:
         candidates.sort(key=lambda x: x.get("score", 0), reverse=True)
-        top_chunks = candidates[:final_k]
+        top_chunks = candidates[:rerank_pool_k]
+
+    t_div = time.perf_counter()
+    top_chunks = _diversify_cross_doc(
+        top_chunks,
+        final_k=final_k,
+        max_per_document=int(
+            getattr(settings, "RAG_MAX_CHUNKS_PER_DOCUMENT", 3) or 3
+        ),
+        dedupe_chars=int(
+            getattr(settings, "RAG_CROSS_DOC_DEDUP_CHARS", 160) or 160
+        ),
+        enabled=diversify_enabled,
+    )
+    timings["stages_ms"]["diversify_ms"] = _ms_since(t_div)
 
     # Expand table / Table-N hits with neighboring chunks for complete grids.
     # Skip for table modality by default — adjacent prose/tables explode tokens.
@@ -1518,12 +1797,14 @@ def retrieve(
     ):
         expand_adjacent = False
     if expand_adjacent:
+        t_adj = time.perf_counter()
         top_chunks = _expand_adjacent_chunks(
             top_chunks,
             user_id=user_id,
             window=int(getattr(settings, "RAG_ADJACENT_CHUNK_WINDOW", 1) or 1),
             final_cap=max(final_k + 2, final_k),
         )
+        timings["stages_ms"]["adjacent_expand_ms"] = _ms_since(t_adj)
 
     # ── Confidence normalisation ──────────────────────────────────────────────
     if top_chunks:
@@ -1542,16 +1823,39 @@ def retrieve(
                 chunk["rerank_score"] = round(float(chunk["rerank_score"]), 4)
             chunk.setdefault("query_modality", query_modality)
 
+    # Soft-delete already applied pre-rerank; re-check final set cheaply.
+    t_soft2 = time.perf_counter()
     top_chunks = _exclude_soft_deleted_chunks(top_chunks, user_id)
+    timings["stages_ms"]["soft_delete_filter_ms"] = float(
+        timings["stages_ms"].get("soft_delete_filter_ms", 0.0)
+    ) + _ms_since(t_soft2)
 
     # Hydrate full structured tables from SQL for answer generation.
-    if getattr(settings, "TABLE_RAG_HYDRATE_ON_RETRIEVE", True) and getattr(
+    needs_hydrate = getattr(settings, "TABLE_RAG_HYDRATE_ON_RETRIEVE", True) and getattr(
         settings, "TABLE_RAG_ENABLED", True
+    )
+    if needs_hydrate and bool(
+        getattr(settings, "TABLE_RAG_SKIP_HYDRATE_WITHOUT_TABLE_HITS", True)
     ):
+        has_table_hit = any(
+            str(c.get("table_id") or "").strip()
+            or str(c.get("chunk_type") or "").lower() in {"table", "table_card", "table_row", "table_row_window"}
+            or str(c.get("content_type") or "").lower() == "table"
+            or c.get("table_json")
+            for c in top_chunks
+        )
+        table_ref_in_query = bool(
+            re.search(r"(?i)\b(?:tables?|tbl\.?)\s*([0-9]{1,3}|[A-Z])\b", query or "")
+        )
+        if query_modality != "table" and not has_table_hit and not table_ref_in_query:
+            needs_hydrate = False
+            timings["hydrate_skipped"] = "no_table_hits"
+    if needs_hydrate:
         try:
             from app.rag.table_rag import hydrate_retrieved_tables
 
             # Scrub unanchored numbers (age/prescribed/cadence) before prune.
+            t_hyd = time.perf_counter()
             hydrate_query = _lookup_query_for_hydrate(query, top_chunks)
             top_chunks = hydrate_retrieved_tables(
                 top_chunks, user_id=user_id, query=hydrate_query
@@ -1562,6 +1866,7 @@ def retrieve(
                 key=lambda x: float(x.get("score") or 0),
                 reverse=True,
             )
+            timings["stages_ms"]["table_hydrate_ms"] = _ms_since(t_hyd)
         except Exception as exc:
             logger.warning("TableRAG hydrate skipped: %s", exc)
 
@@ -1654,6 +1959,51 @@ def retrieve(
         len(top_chunks),
         query,
     )
+
+    if rerank_latency_ms is not None:
+        timings["stages_ms"]["rerank_ms"] = float(rerank_latency_ms)
+    timings["stages_ms"]["total_ms"] = _ms_since(retrieve_t0)
+    timings["total_ms"] = timings["stages_ms"]["total_ms"]
+    timings["candidate_count"] = len(candidates)
+    timings["result_count"] = len(top_chunks)
+    timings["rewrite_triggered"] = rewrite_triggered
+    timings["hyde_fallback_triggered"] = hyde_fallback_triggered
+    timings["search_queries"] = list(search_queries)
+    timings["api_calls"] = {
+        "rerank": 0,
+        "hyde_llm": 1 if hyde_fallback_triggered else 0,
+        "rewrite_llm": 1 if rewrite_triggered else 0,
+    }
+    timings["estimated_cost_usd"] = {
+        "rerank": None,
+        "total_tracked": None,
+    }
+    try:
+        from app.rag.retrieval.bm25 import bm25_cache_stats
+
+        timings["bm25_cache"] = bm25_cache_stats()
+    except Exception:
+        pass
+    try:
+        from app.rag.retrieval.reranker import get_last_rerank_meta, rerank_cache_stats
+
+        meta = get_last_rerank_meta()
+        timings["rerank_meta"] = meta
+        timings["rerank_cache"] = rerank_cache_stats()
+        timings["api_calls"]["rerank"] = int(meta.get("api_calls") or 0)
+        timings["estimated_cost_usd"]["rerank"] = meta.get("estimated_cost_usd")
+        timings["estimated_cost_usd"]["total_tracked"] = meta.get(
+            "estimated_cost_usd"
+        )
+    except Exception:
+        pass
+    try:
+        from app.rag.table_rag.store import table_sql_cache_stats
+
+        timings["table_sql_cache"] = table_sql_cache_stats()
+    except Exception:
+        pass
+    _retrieve_timings.set(timings)
 
     return top_chunks
 

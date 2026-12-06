@@ -19,7 +19,11 @@ import hmac
 import pickle
 import logging
 import re
-from typing import List, Dict, Any, Optional, TYPE_CHECKING
+import threading
+import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from typing import List, Dict, Any, Optional, Tuple, TYPE_CHECKING
 
 from app.config import get_settings
 
@@ -35,6 +39,42 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+# Process-local LRU: path -> (mtime_ns, size, data). Thread-safe.
+_BM25_CACHE: "OrderedDict[str, Tuple[int, int, Dict[str, Any]]]" = OrderedDict()
+_BM25_CACHE_LOCK = threading.RLock()
+_BM25_CACHE_STATS = {"hits": 0, "misses": 0, "loads_ms": 0.0}
+
+
+def bm25_cache_stats() -> Dict[str, Any]:
+    """Return cache hit/miss counters for latency benches."""
+    with _BM25_CACHE_LOCK:
+        return {
+            "size": len(_BM25_CACHE),
+            "hits": int(_BM25_CACHE_STATS["hits"]),
+            "misses": int(_BM25_CACHE_STATS["misses"]),
+            "loads_ms": round(float(_BM25_CACHE_STATS["loads_ms"]), 2),
+            "max_entries": int(getattr(settings, "BM25_CACHE_MAX_ENTRIES", 512) or 0),
+        }
+
+
+def clear_bm25_cache() -> None:
+    """Drop all cached pickles (tests / after bulk delete)."""
+    with _BM25_CACHE_LOCK:
+        _BM25_CACHE.clear()
+        _BM25_CACHE_STATS["hits"] = 0
+        _BM25_CACHE_STATS["misses"] = 0
+        _BM25_CACHE_STATS["loads_ms"] = 0.0
+
+
+def _cache_max() -> int:
+    return int(getattr(settings, "BM25_CACHE_MAX_ENTRIES", 512) or 0)
+
+
+def _invalidate_cache_path(path: str) -> None:
+    key = os.path.abspath(path)
+    with _BM25_CACHE_LOCK:
+        _BM25_CACHE.pop(key, None)
 
 
 def _bm25_hmac_key() -> bytes:
@@ -55,9 +95,10 @@ def _dump_signed_bm25(path: str, data: Dict[str, Any]) -> None:
         f.write(_BM25_BLOB_MAGIC)
         f.write(digest)
         f.write(payload)
+    _invalidate_cache_path(path)
 
 
-def _load_signed_bm25(path: str) -> Optional[Dict[str, Any]]:
+def _read_signed_bm25_from_disk(path: str) -> Optional[Dict[str, Any]]:
     """Load HMAC-signed BM25 blobs only. Unsigned/legacy pickles are rejected."""
     try:
         with open(path, "rb") as f:
@@ -93,12 +134,143 @@ def _load_signed_bm25(path: str) -> Optional[Dict[str, Any]]:
     return data
 
 
+def _load_signed_bm25(path: str) -> Optional[Dict[str, Any]]:
+    """Load BM25 pickle with optional process-local LRU (mtime+size identity)."""
+    abs_path = os.path.abspath(path)
+    max_entries = _cache_max()
+    try:
+        st = os.stat(abs_path)
+        mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+        size = int(st.st_size)
+    except OSError as e:
+        logger.error("Failed to stat BM25 index from %s: %s", path, e)
+        return None
+
+    if max_entries > 0:
+        with _BM25_CACHE_LOCK:
+            cached = _BM25_CACHE.get(abs_path)
+            if cached is not None:
+                c_mtime, c_size, c_data = cached
+                if c_mtime == mtime_ns and c_size == size:
+                    _BM25_CACHE.move_to_end(abs_path)
+                    _BM25_CACHE_STATS["hits"] += 1
+                    return c_data
+                _BM25_CACHE.pop(abs_path, None)
+
+    t0 = time.perf_counter()
+    data = _read_signed_bm25_from_disk(abs_path)
+    load_ms = (time.perf_counter() - t0) * 1000.0
+    if data is None:
+        return None
+
+    if max_entries > 0:
+        with _BM25_CACHE_LOCK:
+            _BM25_CACHE[abs_path] = (mtime_ns, size, data)
+            _BM25_CACHE.move_to_end(abs_path)
+            while len(_BM25_CACHE) > max_entries:
+                _BM25_CACHE.popitem(last=False)
+            _BM25_CACHE_STATS["misses"] += 1
+            _BM25_CACHE_STATS["loads_ms"] += load_ms
+    else:
+        with _BM25_CACHE_LOCK:
+            _BM25_CACHE_STATS["misses"] += 1
+            _BM25_CACHE_STATS["loads_ms"] += load_ms
+    return data
+
+
 _EX_Q = (
     "According to the schedule table, what value applies for the stated parameters?"
 )
 _EX_DOC = "document-id"
 _EX_USER = "user-id"
 _EX_FILE = "document.pdf"
+
+# Minimal English stopwords for cross-doc BM25. Keep domain tokens (mg, dose,
+# not, no, …) — removing them hurts label/PI search more than it helps IDF.
+_BM25_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "and",
+        "or",
+        "of",
+        "to",
+        "in",
+        "on",
+        "for",
+        "is",
+        "are",
+        "was",
+        "were",
+        "be",
+        "been",
+        "being",
+        "with",
+        "as",
+        "by",
+        "at",
+        "from",
+        "that",
+        "this",
+        "these",
+        "those",
+        "it",
+        "its",
+        "into",
+        "than",
+        "then",
+        "what",
+        "which",
+        "who",
+        "whom",
+        "how",
+        "when",
+        "where",
+        "why",
+        "do",
+        "does",
+        "did",
+        "can",
+        "could",
+        "should",
+        "would",
+        "may",
+        "might",
+        "will",
+        "shall",
+        "about",
+        "above",
+        "after",
+        "before",
+        "between",
+        "under",
+        "over",
+        "again",
+        "further",
+        "once",
+        "here",
+        "there",
+        "all",
+        "any",
+        "both",
+        "each",
+        "few",
+        "more",
+        "most",
+        "other",
+        "some",
+        "such",
+        "only",
+        "own",
+        "same",
+        "so",
+        "too",
+        "very",
+        "just",
+        "also",
+    }
+)
 
 
 def get_bm25_dir(user_id: str) -> str:
@@ -125,25 +297,73 @@ def get_bm25_path(user_id: str, document_id: str) -> str:
     return os.path.join(get_bm25_dir(user_id), f"{document_id}.pkl")
 
 def tokenize(text: str) -> List[str]:
-    """Lowercase alphanumeric tokens via ``re.findall(r'\\w+', text.lower())``.
+    """Lowercase alphanumeric tokens with light English stopword removal.
 
     Exact example (the shared question)
     -----------------------------------
     IN:  _EX_Q
     OUT: [
-      "according", "to", "the", "schedule", "table", "what", "value",
-      "applies", "for", "the", "stated", "parameters",
+      "according", "schedule", "table", "value",
+      "applies", "stated", "parameters",
     ]
     Note: hyphenated tokens split on ``\\w+`` boundaries.
 
     Exact example (label chunk text, ILLUSTRATIVE)
     ----------------------------------------------
     IN:  "150 mg or 300 mg every 4 weeks"
-    OUT: ["150", "mg", "or", "300", "mg", "every", "4", "weeks"]
+    OUT: ["150", "mg", "300", "mg", "every", "4", "weeks"]
 
     Next: BM25Okapi corpus tokens at index time; query tokens in ``query_bm25``.
     """
-    return re.findall(r'\w+', text.lower())
+    return [
+        tok
+        for tok in re.findall(r"\w+", (text or "").lower())
+        if tok not in _BM25_STOPWORDS and (len(tok) > 1 or tok.isdigit())
+    ]
+
+
+def _normalize_doc_bm25_scores(
+    results: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Max-normalize scores within one document before cross-doc merge.
+
+    Per-document BM25Okapi IDF is not comparable across pickles. Dividing by
+    each doc's peak score keeps rank order inside the doc while letting each
+    document's best hit compete fairly for the global top-k pool (instead of
+    one long PDF's raw-score tail crowding out other docs' heads).
+    """
+    if not results:
+        return results
+    peak = max(float(r.get("score") or 0.0) for r in results)
+    if peak <= 0:
+        return results
+    out: List[Dict[str, Any]] = []
+    for row in results:
+        item = dict(row)
+        raw = float(row.get("score") or 0.0)
+        item["bm25_raw_score"] = raw
+        item["score"] = raw / peak
+        out.append(item)
+    return out
+
+
+def _merge_cross_doc_bm25(
+    per_doc_results: List[List[Dict[str, Any]]],
+    *,
+    top_k: int,
+) -> List[Dict[str, Any]]:
+    """Normalize each doc's hits, then take a global top-k by normalized score."""
+    merged: List[Dict[str, Any]] = []
+    for results in per_doc_results:
+        merged.extend(_normalize_doc_bm25_scores(results))
+    merged.sort(
+        key=lambda x: (
+            float(x.get("score") or 0.0),
+            float(x.get("bm25_raw_score") or 0.0),
+        ),
+        reverse=True,
+    )
+    return merged[: max(0, int(top_k))]
 
 def store_bm25_index(chunks: List[Dict[str, Any]], document_id: str, filename: str, user_id: str):
     """Build BM25Okapi over chunk texts and pickle ``{bm25, chunks}``.
@@ -273,6 +493,56 @@ def _query_single_index(
     return results
 
 
+def _query_worker_count(n_paths: int) -> int:
+    configured = int(getattr(settings, "BM25_QUERY_WORKERS", 8) or 1)
+    if configured <= 1 or n_paths <= 1:
+        return 1
+    return max(1, min(configured, n_paths))
+
+
+def _query_many_paths(
+    paths: List[str],
+    tokenized_query: List[str],
+    top_k: int,
+    filters: Optional["MetadataFilter"] = None,
+) -> List[Dict[str, Any]]:
+    """Score many pickles (serial or thread-pooled), then cross-doc merge."""
+    existing = [p for p in paths if os.path.exists(p)]
+    if not existing:
+        return []
+
+    workers = _query_worker_count(len(existing))
+    per_doc: List[List[Dict[str, Any]]] = []
+    if workers == 1:
+        for path in existing:
+            per_doc.append(
+                _query_single_index(path, tokenized_query, top_k, filters=filters)
+            )
+    else:
+        # Preserve path order so merge is deterministic across runs.
+        slots: List[Optional[List[Dict[str, Any]]]] = [None] * len(existing)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(
+                    _query_single_index,
+                    path,
+                    tokenized_query,
+                    top_k,
+                    filters,
+                ): idx
+                for idx, path in enumerate(existing)
+            }
+            for fut in as_completed(futures):
+                idx = futures[fut]
+                try:
+                    slots[idx] = fut.result()
+                except Exception as exc:
+                    logger.warning("BM25 parallel score failed for path idx=%s: %s", idx, exc)
+                    slots[idx] = []
+        per_doc = [row or [] for row in slots]
+    return _merge_cross_doc_bm25(per_doc, top_k=top_k)
+
+
 def query_bm25(
     query: str,
     user_id: str,
@@ -311,29 +581,17 @@ def query_bm25(
     if effective_ids is not None:
         if not effective_ids:
             return []
-        all_results = []
-        for doc_id in effective_ids:
-            path = get_bm25_path(user_id, doc_id)
-            if os.path.exists(path):
-                results = _query_single_index(
-                    path, tokenized_query, top_k, filters=filters
-                )
-                all_results.extend(results)
-        all_results.sort(key=lambda x: x["score"], reverse=True)
-        return all_results[:top_k]
+        paths = [get_bm25_path(user_id, doc_id) for doc_id in effective_ids]
+        return _query_many_paths(paths, tokenized_query, top_k, filters=filters)
 
     user_dir = get_bm25_dir(user_id)
-    all_results = []
-    for path in glob.glob(os.path.join(user_dir, "*.pkl")):
-        results = _query_single_index(path, tokenized_query, top_k, filters=filters)
-        all_results.extend(results)
-
-    all_results.sort(key=lambda x: x["score"], reverse=True)
-    return all_results[:top_k]
+    paths = sorted(glob.glob(os.path.join(user_dir, "*.pkl")))
+    return _query_many_paths(paths, tokenized_query, top_k, filters=filters)
 
 def delete_bm25_index(document_id: str, user_id: str):
     """Remove one document pickle if present."""
     path = get_bm25_path(user_id, document_id)
+    _invalidate_cache_path(path)
     if os.path.exists(path):
         try:
             os.remove(path)
@@ -347,6 +605,7 @@ def delete_user_bm25_indexes(user_id: str):
     if os.path.exists(user_dir):
         try:
             for path in glob.glob(os.path.join(user_dir, "*.pkl")):
+                _invalidate_cache_path(path)
                 os.remove(path)
             os.rmdir(user_dir)
             logger.info(f"Deleted BM25 directory for user {user_id}")

@@ -115,17 +115,23 @@ def embed_hypothetical_document(hypo_text: str) -> Optional[List[float]]:
         return None
 
 
-def dense_embedding_for_query(question: str) -> tuple[List[float], Optional[str]]:
+def dense_embedding_for_query(
+    question: str,
+    *,
+    force: bool = False,
+) -> tuple[List[float], Optional[str]]:
     """
     Resolve the dense-search embedding for one retrieve call.
 
     Returns ``(embedding, hypo_text_or_none)``.
     When HyDE is disabled or fails, falls back to ``embed_query(question)``.
+    Pass ``force=True`` for low-confidence fallbacks that temporarily enable
+    HyDE without flipping ``HYDE_ENABLED`` for every query.
     ``hypo_text`` is for debug/telemetry only — never pass it to the answer LLM.
     """
     from app.rag.embeddings.embeddings import embed_query
 
-    if not hyde_enabled():
+    if not force and not hyde_enabled():
         return embed_query(question), None
 
     hypo = generate_hypothetical_document(question)

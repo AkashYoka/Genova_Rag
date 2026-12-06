@@ -27,6 +27,18 @@ _DEFAULT_REGISTRY: dict[str, dict[str, dict[str, Any]]] = {
         }
     },
     "bedrock": {
+        # Cohere Rerank on Bedrock is billed per search request (not tokens).
+        # One request covering ≤100 documents ≈ 1 search unit on published lists.
+        "cohere.rerank-v3-5:0": {
+            "input_usd_per_1m": 0.0,
+            "output_usd_per_1m": 0.0,
+            "per_request_usd": 0.001,
+            "cost_type": "estimated",
+            "pricing_note": (
+                "Estimated using published Cohere Rerank-style search-unit list "
+                "rates (~$1.00 / 1K searches for ≤100 docs). Not an AWS bill."
+            ),
+        },
         "us.amazon.nova-2-lite-v1:0": {
             "input_usd_per_1m": 0.33,
             "output_usd_per_1m": 2.75,
@@ -179,12 +191,13 @@ def estimate_cost_usd(
             "pricing_note": note or "Local inference — $0 API cost.",
         }
 
-    # Need at least input or output token counts to estimate.
+    per_request = rates.get("per_request_usd")
+    # Need token counts, or a per-request rate (rerank search units).
     has_tokens = any(
         isinstance(v, int)
         for v in (input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
     )
-    if not has_tokens:
+    if not has_tokens and per_request is None:
         return {
             "estimated_cost_usd": None,
             "cost_type": "unavailable",
@@ -193,20 +206,25 @@ def estimate_cost_usd(
         }
 
     total = 0.0
-    if isinstance(input_tokens, int):
-        total += input_tokens / 1_000_000 * float(rates.get("input_usd_per_1m") or 0.0)
-    if isinstance(output_tokens, int):
-        total += output_tokens / 1_000_000 * float(rates.get("output_usd_per_1m") or 0.0)
-    if isinstance(cache_read_tokens, int):
-        total += cache_read_tokens / 1_000_000 * float(
-            rates.get("cache_read_usd_per_1m") or 0.0
-        )
-    if isinstance(cache_write_tokens, int):
-        total += cache_write_tokens / 1_000_000 * float(
-            rates.get("cache_write_usd_per_1m")
-            or rates.get("input_usd_per_1m")
-            or 0.0
-        )
+    if per_request is not None:
+        # Callers pass search-request count via input_tokens (default 1).
+        requests = int(input_tokens) if isinstance(input_tokens, int) and input_tokens > 0 else 1
+        total += requests * float(per_request)
+    else:
+        if isinstance(input_tokens, int):
+            total += input_tokens / 1_000_000 * float(rates.get("input_usd_per_1m") or 0.0)
+        if isinstance(output_tokens, int):
+            total += output_tokens / 1_000_000 * float(rates.get("output_usd_per_1m") or 0.0)
+        if isinstance(cache_read_tokens, int):
+            total += cache_read_tokens / 1_000_000 * float(
+                rates.get("cache_read_usd_per_1m") or 0.0
+            )
+        if isinstance(cache_write_tokens, int):
+            total += cache_write_tokens / 1_000_000 * float(
+                rates.get("cache_write_usd_per_1m")
+                or rates.get("input_usd_per_1m")
+                or 0.0
+            )
 
     return {
         "estimated_cost_usd": round(total, 8),

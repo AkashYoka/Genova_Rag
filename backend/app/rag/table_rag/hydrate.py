@@ -10,7 +10,7 @@ from app.config import get_settings
 from app.rag.table_rag.ids import parse_table_payload
 from app.rag.table_rag.independent_rows import independent_rows_prompt_block
 from app.rag.table_rag.nxt import compact_table_prompt_block
-from app.rag.table_rag.store import list_document_tables, load_tables_by_ids
+from app.rag.table_rag.store import list_tables_for_documents, load_tables_by_ids
 
 logger = logging.getLogger(__name__)
 
@@ -158,28 +158,28 @@ def _inject_caption_matched_siblings(
             best_have = ov
 
     scored: List[Tuple[int, int, Dict[str, Any]]] = []
-    for did in doc_ids:
-        try:
-            rows = list_document_tables(document_id=did, user_id=user_id)
-        except Exception as exc:
-            logger.warning("Sibling table list failed for %s: %s", did, exc)
+    try:
+        all_rows = list_tables_for_documents(document_ids=doc_ids, user_id=user_id)
+    except Exception as exc:
+        logger.warning("Sibling table batch list failed: %s", exc)
+        all_rows = []
+    for row in all_rows:
+        did = str(row.get("document_id") or "").strip()
+        tid = str(row.get("table_id") or "").strip()
+        if not did or not tid:
             continue
-        for row in rows:
-            tid = str(row.get("table_id") or "").strip()
-            if not tid:
-                continue
-            key = f"{did}:{tid}"
-            if key in have_ids or tid in have_ids:
-                continue
-            cap = str(row.get("caption") or "")
-            scope, overlap = _caption_rank_score(query, cap)
-            # Only inject when caption overlap beats what retrieval already has,
-            # or Table-N scope lock applies.
-            if scope <= 0 and overlap < 2:
-                continue
-            if scope <= 0 and overlap <= best_have:
-                continue
-            scored.append((scope, overlap, row))
+        key = f"{did}:{tid}"
+        if key in have_ids or tid in have_ids:
+            continue
+        cap = str(row.get("caption") or "")
+        scope, overlap = _caption_rank_score(query, cap)
+        # Only inject when caption overlap beats what retrieval already has,
+        # or Table-N scope lock applies.
+        if scope <= 0 and overlap < 2:
+            continue
+        if scope <= 0 and overlap <= best_have:
+            continue
+        scored.append((scope, overlap, row))
 
     if not scored:
         return items
@@ -402,7 +402,8 @@ def hydrate_retrieved_tables(
         out.append(item)
 
     # Vector hits often miss the caption-best sibling; inject from SQL.
-    if query and query.strip():
+    sibling_expand = bool(getattr(settings, "TABLE_RAG_SIBLING_EXPAND", True))
+    if sibling_expand and query and query.strip():
         out = _inject_caption_matched_siblings(
             out, user_id=user_id, query=query, max_inject=max(2, full_n // 2)
         )

@@ -69,7 +69,7 @@ def test_inject_sibling_when_caption_overlap_beats_retrieved(monkeypatch):
         },
     ]
     monkeypatch.setattr(
-        "app.rag.table_rag.hydrate.list_document_tables",
+        "app.rag.table_rag.hydrate.list_tables_for_documents",
         lambda **kwargs: siblings,
     )
     out = _inject_caption_matched_siblings(
@@ -139,7 +139,7 @@ def test_hydrate_orders_higher_overlap_caption_first(monkeypatch):
         lambda **kwargs: loaded,
     )
     monkeypatch.setattr(
-        "app.rag.table_rag.hydrate.list_document_tables",
+        "app.rag.table_rag.hydrate.list_tables_for_documents",
         lambda **kwargs: siblings,
     )
     out = hydrate_retrieved_tables(chunks, user_id="u1", query=q)

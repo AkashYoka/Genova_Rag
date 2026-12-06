@@ -173,7 +173,9 @@ class Settings(BaseSettings):
     # ── RAG Pipeline ─────────────────────────────────────
     CHUNK_SIZE: int = 1000
     CHUNK_OVERLAP: int = 200
-    TOP_K_RETRIEVAL: int = 20 # Fetch more candidates for reranking
+    # Stage-1 pool for hybrid RRF before cross-encoder. 40 improves whole-corpus
+    # recall (~15k–30k chunks) without changing final TOP_K_RERANK context size.
+    TOP_K_RETRIEVAL: int = 40
     TOP_K_RERANK: int = 8 # Final number of chunks to return after reranking
 
     # ── Hierarchical semantic chunking ───────────────────
@@ -295,11 +297,41 @@ class Settings(BaseSettings):
     # ── Hybrid Search / RRF ───────────────────────────────
     USE_HYBRID_SEARCH: bool = True   # set to False to fall back to vector-only
     RRF_K: int = 60                  # RRF rank constant; 60 is the standard default
+    # Process-local LRU for HMAC-verified BM25 pickles (mtime+size keyed).
+    # 0 disables caching (reload from disk every query — useful for A/B benches).
+    BM25_CACHE_MAX_ENTRIES: int = 512
+    # Parallel pickle load+score for multi-doc / whole-corpus BM25. 1 = serial.
+    BM25_QUERY_WORKERS: int = 8
+    # Overlap Chroma dense query with BM25 in stage-1 (ThreadPool, 2 workers).
+    RETRIEVAL_PARALLEL_HYBRID: bool = True
+    # Cap Bedrock rerank inputs by RRF score without lowering TOP_K_RETRIEVAL.
+    # Preserves recall of the stage-1 pool while bounding network payload.
+    RERANK_MAX_CANDIDATES: int = 80
+    # When True, shrink the Bedrock pool for strong/scoped hits (never below
+    # RERANK_ADAPTIVE_MIN / TOP_K_RETRIEVAL floor applied in retriever).
+    RERANK_ADAPTIVE_CANDIDATES: bool = True
+    RERANK_ADAPTIVE_MIN: int = 40
+    RERANK_ADAPTIVE_SCOPED: int = 60
+    # Process/Redis cache of Bedrock rerank score vectors (auth-scoped keys).
+    RERANK_RESULT_CACHE_ENABLED: bool = True
+    RERANK_RESULT_CACHE_TTL: int = 1800
     # HyDE: embed a hypothetical document for dense search only (BM25 stays on
-    # the original question). Default off for backward compatibility.
+    # the original question). Default off (always-on adds an LLM call per ask).
     HYDE_ENABLED: bool = False
+    # When stage-1 top RRF is weak, run one HyDE dense pass (vocab mismatch aid)
+    # without requiring HYDE_ENABLED for every query.
+    HYDE_ON_LOW_CONFIDENCE: bool = True
+    # Skip low-confidence HyDE when a single document is already attached
+    # (scoped dense+BM25 is usually enough; saves an LLM call).
+    HYDE_SKIP_WHEN_SCOPED: bool = True
     HYDE_MAX_TOKENS: int = 256
     HYDE_TEMPERATURE: float = 0.3
+    # Cross-doc diversity after rerank (boilerplate / near-dup labels).
+    RAG_CROSS_DOC_DEDUP_ENABLED: bool = True
+    RAG_CROSS_DOC_DEDUP_CHARS: int = 160
+    RAG_MAX_CHUNKS_PER_DOCUMENT: int = 3
+    # Multi-attach fair-merge is O(N retrieves). Above this, one $in pass is used.
+    MULTI_ATTACH_FAIR_MERGE_MAX_DOCS: int = 20
     # Pull neighboring chunks when a hit is a table or references Table N.
     RAG_EXPAND_ADJACENT_CHUNKS: bool = True
     RAG_ADJACENT_CHUNK_WINDOW: int = 1
@@ -312,6 +344,10 @@ class Settings(BaseSettings):
     TABLE_RAG_ENABLED: bool = True
     TABLE_RAG_MAX_ROWS_PER_TABLE: int = 200
     TABLE_RAG_HYDRATE_ON_RETRIEVE: bool = True
+    # Skip SQL hydrate when top chunks have no table signals (paragraph-only).
+    TABLE_RAG_SKIP_HYDRATE_WITHOUT_TABLE_HITS: bool = True
+    # Process-local LRU for hydrated table SQL rows (user+doc+table+version).
+    TABLE_RAG_SQL_CACHE_MAX_ENTRIES: int = 256
     TABLE_RAG_INDEX_VERSION: str = "v3_layout_table"
     # Final chunk count for table-modality answers (token control).
     # Keep ≥ TOP_K_RERANK so sibling dosing matrices are not sliced off before
@@ -341,9 +377,11 @@ class Settings(BaseSettings):
     TABLE_RAG_MAX_ROW_WINDOWS: int = 40
     # LLM query rewrite is OFF by default; only used as low-confidence fallback.
     TABLE_RAG_QUERY_REWRITE_ENABLED: bool = False
-    # RRF scale with k=60 → scores ≈ 1/(60+rank) ∈ ~0.015–0.033 (not cosine 0–1).
-    # Default ~P15–P20 of typical weak matches; calibrate via scripts/calibrate_table_rag.py.
-    TABLE_RAG_REWRITE_FALLBACK_THRESHOLD: float = 0.018
+    # RRF scale with k=60 → scores ≈ 1/(60+rank) ∈ ~0.0125–0.033 (not cosine 0–1).
+    # Single-list rank-1 ≈ 1/61 ≈ 0.0164. Threshold must sit *below* that so a
+    # good one-retriever hit does not fire an extra LLM rewrite. ~rank-12 single
+    # list: 1/(60+12) ≈ 0.0139 → use 0.014.
+    TABLE_RAG_REWRITE_FALLBACK_THRESHOLD: float = 0.014
     # Coordinate selector: top-K hydrated tables sent to the LLM.
     # 4 was too aggressive: sibling dosing/spec matrices often ranked 5–10 and
     # never reached the selector, causing abstentions or wrong-table answers.

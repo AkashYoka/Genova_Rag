@@ -244,7 +244,7 @@ export default function UnifiedSidebar({
           {filteredSessions.length === 0 ? (
             <p className="px-2 py-3 text-xs leading-relaxed text-[var(--gd-muted)]">
               {sessions.length === 0
-                ? "No conversations yet. Start one to ask about a document."
+                ? "No conversations yet. Start one to ask across your documents."
                 : `No chats match “${sessionQuery.trim()}”.`}
             </p>
           ) : (

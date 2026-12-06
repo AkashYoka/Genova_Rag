@@ -1212,26 +1212,8 @@ def _generate_answer_direct(
 
     attach_ids = _unique_document_ids(document_ids)
 
-    # No documents attached: require at least one source before corpus search.
-    if not has_attach:
-        _resolve_runtime_prompts(
-            question=question,
-            user_id=user_id,
-            document_id=None,
-            document_ids=[],
-            chat_history=chat_history,
-            retrieved_context=None,
-            llm_provider=llm_provider,
-            prompt_type="rag",
-            session_id=session_id,
-        )
-        return {
-            "answer": (
-                "Attach at least one document to search, then ask your question again."
-            ),
-            "sources": [],
-        }
-
+    # No attachments → whole-corpus retrieve (document_ids=None).
+    # Attachments → optional summarize shortcut, else scoped retrieve.
     summarize_pack = (
         _build_attached_summarize_context(question, user_id, attach_ids)
         if attach_ids
@@ -1497,27 +1479,8 @@ def _generate_answer_stream_direct(
     yield f"data: {json.dumps({'type': 'status', 'data': 'retrieving'})}\n\n"
     attach_ids = _unique_document_ids(document_ids)
 
-    # No documents attached: require at least one source before corpus search.
-    if not has_attach:
-        _resolve_runtime_prompts(
-            question=question,
-            user_id=user_id,
-            document_id=None,
-            document_ids=[],
-            chat_history=chat_history,
-            retrieved_context=None,
-            llm_provider=llm_provider,
-            prompt_type="rag",
-            session_id=session_id,
-        )
-        msg = (
-            "Attach at least one document to search, then ask your question again."
-        )
-        yield f"data: {json.dumps({'type': 'sources', 'data': []})}\n\n"
-        yield f"data: {json.dumps({'type': 'token', 'data': msg})}\n\n"
-        yield f"data: {json.dumps({'type': 'done'})}\n\n"
-        return
-
+    # No attachments → whole-corpus retrieve (document_ids=None).
+    # Attachments → optional summarize shortcut, else scoped retrieve.
     summarize_pack = (
         _build_attached_summarize_context(question, user_id, attach_ids)
         if attach_ids

@@ -459,12 +459,6 @@ export default function ChatPanel({
       return;
     }
 
-    if (attachedDocs.length < 1) {
-      toast.error("Attach at least one document to search.");
-      setAttachPickerOpen(true);
-      return;
-    }
-
     // Always read the live store value at send-time so a just-switched
     // session is never overwritten by a stale React closure.
     const sessionIdForRequest = useChatStore.getState().activeSessionId;
@@ -1117,12 +1111,12 @@ export default function ChatPanel({
             <h3>
               {activeDoc
                 ? t("chat.askAboutDocument")
-                : t("chat.selectDocument")}
+                : t("chat.askAcrossLibrary")}
             </h3>
             <p>
               {activeDoc
                 ? t("chat.readyPrompt", { name: activeDoc.original_name })
-                : t("chat.uploadPrompt")}
+                : t("chat.libraryPrompt")}
             </p>
           </div>
         ) : (
@@ -1267,7 +1261,7 @@ export default function ChatPanel({
                   className="genova-composer-scope-value genova-composer-scope-cta"
                   onClick={() => setAttachPickerOpen(true)}
                 >
-                  Attach a source to search
+                  All documents
                 </button>
               )}
             </div>
@@ -1278,7 +1272,7 @@ export default function ChatPanel({
                   <div>
                     <p className="genova-composer-picker-title">Attach sources</p>
                     <p className="genova-composer-picker-sub">
-                      Select at least one PDF to search
+                      Optional — leave empty to search all documents
                     </p>
                   </div>
                   <span className="genova-composer-picker-count">
@@ -1329,7 +1323,7 @@ export default function ChatPanel({
                 <div className="genova-composer-picker-foot">
                   <span>
                     {attachedDocs.length === 0
-                      ? "Attach a source to enable search"
+                      ? "Searching all documents"
                       : `Searching ${attachedDocs.length} source${attachedDocs.length === 1 ? "" : "s"}`}
                   </span>
                   <button
@@ -1357,7 +1351,7 @@ export default function ChatPanel({
                 placeholder={
                   attachedDocs.length > 0
                     ? `Ask about ${attachedDocs.length} attached PDF${attachedDocs.length === 1 ? "" : "s"}…`
-                    : "Attach a source, then ask a question…"
+                    : "Ask across your documents…"
                 }
                 disabled={streaming}
                 className="genova-composer-input"
@@ -1514,15 +1508,10 @@ export default function ChatPanel({
                       id="send-btn"
                       type="button"
                       onClick={streaming ? handleStop : handleSend}
-                      disabled={
-                        !streaming &&
-                        (!input.trim() || attachedDocs.length < 1)
-                      }
+                      disabled={!streaming && !input.trim()}
                       className={cn(
                         "genova-composer-send",
-                        (streaming ||
-                          (input.trim() && attachedDocs.length > 0)) &&
-                          "is-ready",
+                        (streaming || !!input.trim()) && "is-ready",
                       )}
                       aria-label={
                         streaming ? "Stop generating" : "Send message"
@@ -1538,11 +1527,7 @@ export default function ChatPanel({
                       </span>
                     </TooltipTrigger>
                     <TooltipContent>
-                      {streaming
-                        ? "Stop generating"
-                        : attachedDocs.length < 1
-                          ? "Attach a source to search"
-                          : "Send message"}
+                      {streaming ? "Stop generating" : "Send message"}
                     </TooltipContent>
                   </Tooltip>
                 </div>
