@@ -177,3 +177,116 @@ def test_ask_returns_trace_id(client, auth_headers, user, monkeypatch):
     data = response.json()
     assert data.get("trace_id")
     uuid.UUID(data["trace_id"])
+
+
+def test_record_compaction_and_stages_in_trace_metadata(db_session, monkeypatch):
+    monkeypatch.setenv("AI_TRACE_ENABLED", "true")
+    monkeypatch.setattr("app.database.SessionLocal", lambda: db_session)
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+
+    ctx = ai_tracing.begin_ai_trace(
+        question="Follow-up dose?",
+        user_id=str(uuid.uuid4()),
+        request_type="rag",
+    )
+    assert ctx is not None
+    ai_tracing.record_retrieval(
+        search_query="dose",
+        search_method="hybrid_rrf+rerank",
+        chunks=[{"id": "c1", "filename": "x.pdf", "document_id": "d1", "text": "300 mg"}],
+        duration_ms=450.0,
+        metadata={
+            "candidate_count": 40,
+            "candidates_before_rerank": 40,
+            "results_after_rerank": 1,
+            "stages_ms": {
+                "embed_ms": 20,
+                "chroma_bm25_parallel_ms": 180,
+                "chroma_ms": 160,
+                "bm25_ms": 90,
+                "rerank_ms": 200,
+                "table_hydrate_ms": 40,
+                "total_ms": 450,
+            },
+        },
+    )
+    ai_tracing.record_compaction(
+        {
+            "triggered": True,
+            "tokens_before": 2900,
+            "tokens_after": 400,
+            "utilization": 0.91,
+            "compression_ratio": 0.14,
+            "summarizer": {"latency_ms": 120.0, "fallback_digest": False},
+        }
+    )
+    ai_tracing.record_llm_call(
+        model_name="test-model",
+        provider="bedrock",
+        usage={"input_tokens": 100, "output_tokens": 20, "total_tokens": 120},
+        latency_ms=800.0,
+        raw_response="300 mg",
+    )
+    ai_tracing.set_final_answer("300 mg", status="success")
+    tid = ai_tracing.finish_ai_trace(status="success")
+
+    row = db_session.query(AITrace).filter(AITrace.trace_id == tid).first()
+    assert row is not None
+    import json
+
+    meta = json.loads(row.metadata_json or "{}")
+    assert meta.get("compaction", {}).get("triggered") is True
+    assert meta.get("retrieval_stages_ms", {}).get("chroma_bm25_parallel_ms") == 180
+    assert meta.get("answer_metrics", {}).get("rerank_ms") == 200
+
+
+def test_admin_ai_monitoring_overview(client, db_session, user):
+    _, headers = _admin_headers(db_session)
+    import json
+    from datetime import datetime, timezone
+
+    tid = str(uuid.uuid4())
+    row = AITrace(
+        trace_id=tid,
+        user_id=user.id,
+        question="monitoring probe",
+        request_type="rag",
+        status="success",
+        duration_ms=900.0,
+        total_tokens=50,
+        provider="bedrock",
+        created_at=datetime.now(timezone.utc),
+        metadata_json=json.dumps(
+            {
+                "retrieval_stages_ms": {
+                    "total_ms": 300,
+                    "rerank_ms": 150,
+                    "table_hydrate_ms": 40,
+                },
+                "compaction": {
+                    "triggered": True,
+                    "tokens_before": 2000,
+                    "tokens_after": 400,
+                    "compression_ratio": 0.2,
+                    "summarizer": {"latency_ms": 50},
+                },
+                "answer_metrics": {"generation_ms": 500},
+            }
+        ),
+    )
+    db_session.add(row)
+    db_session.commit()
+
+    forbidden = client.get("/api/v1/admin/ai-monitoring")
+    assert forbidden.status_code in (401, 403)
+
+    ok = client.get("/api/v1/admin/ai-monitoring", headers=headers)
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["usage"]["total_queries"] >= 1
+    assert body["performance"]["avg_response_latency_ms"] is not None
+    assert body["retrieval_quality"]["recall_at_5"] is None
+    assert "note" in body["retrieval_quality"]
+    assert body["conversation_memory"]["total_compaction_events"] >= 1

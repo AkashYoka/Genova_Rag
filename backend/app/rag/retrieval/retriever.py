@@ -23,6 +23,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from typing import List, Dict, Any, Optional, Sequence, Set, Tuple
 
+# Eager numpy import: hybrid retrieve overlaps Chroma + BM25 in threads;
+# a cold concurrent numpy import races into `numpy._typing` circular failures.
+import numpy  # noqa: F401
+
 from app.config import get_settings
 from app.rag.embeddings.embeddings import embed_query
 from app.rag.utils.tracing import trace_function
@@ -234,10 +238,14 @@ def _numeric_query_variants(query: str) -> List[str]:
     """Extra search strings from the question's own numbers + content words.
 
     Only tokens from the query — no canned cue phrases.
+    Long questions already embed the numbers in prose/BM25, so skip expansion
+    (avoids 2–3× sequential embed+hybrid cost on clinical narratives).
     """
     q = query.strip()
     nums = _query_number_strings(q)
     if not q or len(nums) < 2:
+        return []
+    if len(q) >= 120:
         return []
     variants: List[str] = [" ".join(nums[:8])]
     topic_tokens = sorted(_query_content_tokens(q))[:8]
@@ -1391,6 +1399,10 @@ def retrieve(
 
     def _run_chroma(query_embedding: List[float]) -> List[Dict[str, Any]]:
         try:
+            # Touch numpy on this thread before chromadb/hnsw so a cold import
+            # cannot race with the sibling BM25 worker thread.
+            import numpy  # noqa: F401
+
             return query_chunks(
                 query_embedding=query_embedding,
                 user_id=user_id,
@@ -1492,25 +1504,23 @@ def retrieve(
             return vector_results
 
         # ── Default path: multi-query dense + BM25 per variant ───────────────
-        pool = []
-        for search_query in search_queries:
+        # Numeric clinical asks expand to ≤4 variants; run them overlapped so
+        # wall time ≈ slowest variant (not sum). Each variant still overlaps
+        # Chroma+BM25 via `_hybrid_pair`.
+        def _one_variant(search_query: str) -> Tuple[List[Dict[str, Any]], Dict[str, float]]:
+            stage_ms: Dict[str, float] = {}
             t_embed = time.perf_counter()
             query_vector = embed_query(search_query)
-            timings["stages_ms"]["embed_ms"] = float(
-                timings["stages_ms"].get("embed_ms", 0.0)
-            ) + _ms_since(t_embed)
+            stage_ms["embed_ms"] = _ms_since(t_embed)
 
             vector_results, bm25_results, pair_ms = _hybrid_pair(
                 query_vector, search_query
             )
-            for k, v in pair_ms.items():
-                timings["stages_ms"][k] = (
-                    float(timings["stages_ms"].get(k, 0.0)) + float(v)
-                )
+            stage_ms.update(pair_ms)
 
             if settings.USE_HYBRID_SEARCH:
                 if not vector_results and not bm25_results:
-                    continue
+                    return [], stage_ms
                 merged = rrf_merge(
                     vector_results=vector_results,
                     bm25_results=bm25_results,
@@ -1518,9 +1528,23 @@ def retrieve(
                 )
                 for chunk in merged:
                     chunk["score"] = chunk.pop("rrf_score")
-                pool.extend(merged)
-            else:
-                pool.extend(vector_results)
+                return merged, stage_ms
+            return list(vector_results), stage_ms
+
+        pool: List[Dict[str, Any]] = []
+        if len(search_queries) <= 1:
+            results = [_one_variant(search_queries[0])] if search_queries else []
+        else:
+            workers = min(len(search_queries), 4)
+            with ThreadPoolExecutor(max_workers=workers) as variant_pool:
+                results = list(variant_pool.map(_one_variant, search_queries))
+
+        for merged, stage_ms in results:
+            for k, v in stage_ms.items():
+                timings["stages_ms"][k] = (
+                    float(timings["stages_ms"].get(k, 0.0)) + float(v)
+                )
+            pool.extend(merged)
         return pool
 
     # ── Stage 1: Hybrid retrieval (LLM rewrite OFF by default) ───────────────
@@ -1905,61 +1929,6 @@ def retrieve(
         "error": rerank_error,
     }
 
-    try:
-        from app.rag.retrieval.rag_debug import record_retrieval
-
-        record_retrieval(
-            method=method,
-            chunks=top_chunks,
-            rerank_enabled=rerank_enabled,
-        )
-    except Exception:
-        pass
-    try:
-        from app.services import ai_tracing
-
-        ai_tracing.record_retrieval(
-            search_query=query,
-            search_method=method,
-            chunks=top_chunks,
-            filters={
-                "document_id": document_id,
-                "document_ids": document_ids,
-                "top_k": final_k,
-                "query_modality": query_modality,
-                "rewrite_triggered": rewrite_triggered,
-                "top1_rrf_score": top1,
-            },
-            selected_chunk_ids=reranked_ids,
-            duration_ms=rerank_latency_ms,
-            metadata={
-                "search_queries": search_queries,
-                "rerank_enabled": rerank_enabled,
-                "candidate_count": len(candidates),
-                "ndcg_at_10": ndcg_at_10,
-                "ndcg_at_10_definition": (
-                    "NDCG@10 (Normalized Discounted Cumulative Gain) measures "
-                    "how good your RAG system is at ranking relevant documents "
-                    "in its top 10 results."
-                ),
-                "ndcg_at_10_note": (
-                    "Proxy: stage-1 (hybrid) order scored with Bedrock Cohere "
-                    "Rerank 3.5 relevance. Higher is better (1.0 = ideal). "
-                    "Null when reranker is off or scores are unavailable."
-                    if rerank_enabled
-                    else "Enable RERANKER_ENABLED to compute NDCG@10."
-                ),
-                "reranker": reranker_stats,
-            },
-        )
-    except Exception:
-        pass
-    logger.info(
-        "Retrieved %d relevant chunks for query: '%s'",
-        len(top_chunks),
-        query,
-    )
-
     if rerank_latency_ms is not None:
         timings["stages_ms"]["rerank_ms"] = float(rerank_latency_ms)
     timings["stages_ms"]["total_ms"] = _ms_since(retrieve_t0)
@@ -2004,6 +1973,73 @@ def retrieve(
     except Exception:
         pass
     _retrieve_timings.set(timings)
+
+    try:
+        from app.rag.retrieval.rag_debug import record_retrieval
+
+        record_retrieval(
+            method=method,
+            chunks=top_chunks,
+            rerank_enabled=rerank_enabled,
+        )
+    except Exception:
+        pass
+    try:
+        from app.services import ai_tracing
+
+        # Persist full stage timings so admin traces show parallel Chroma/BM25
+        # correctly (wall clock via chroma_bm25_parallel_ms, not sum).
+        stages_ms = dict(timings.get("stages_ms") or {})
+        ai_tracing.record_retrieval(
+            search_query=query,
+            search_method=method,
+            chunks=top_chunks,
+            filters={
+                "document_id": document_id,
+                "document_ids": document_ids,
+                "top_k": final_k,
+                "query_modality": query_modality,
+                "rewrite_triggered": rewrite_triggered,
+                "top1_rrf_score": top1,
+            },
+            selected_chunk_ids=reranked_ids,
+            duration_ms=float(timings.get("total_ms") or 0.0) or rerank_latency_ms,
+            metadata={
+                "search_queries": search_queries,
+                "rerank_enabled": rerank_enabled,
+                "candidate_count": len(candidates),
+                "candidates_before_rerank": len(candidates),
+                "results_after_rerank": len(top_chunks),
+                "stages_ms": stages_ms,
+                "bm25_cache": timings.get("bm25_cache"),
+                "rerank_cache": timings.get("rerank_cache"),
+                "table_sql_cache": timings.get("table_sql_cache"),
+                "api_calls": timings.get("api_calls"),
+                "estimated_cost_usd": timings.get("estimated_cost_usd"),
+                "ndcg_at_10": ndcg_at_10,
+                "ndcg_at_10_definition": (
+                    "NDCG@10 (Normalized Discounted Cumulative Gain) measures "
+                    "how good your RAG system is at ranking relevant documents "
+                    "in its top 10 results."
+                ),
+                "ndcg_at_10_note": (
+                    "Proxy: stage-1 (hybrid) order scored with Bedrock Cohere "
+                    "Rerank 3.5 relevance. Higher is better (1.0 = ideal). "
+                    "Null when reranker is off or scores are unavailable. "
+                    "Not a labeled-eval metric."
+                    if rerank_enabled
+                    else "Enable RERANKER_ENABLED to compute NDCG@10."
+                ),
+                "reranker": reranker_stats,
+            },
+        )
+    except Exception:
+        pass
+    logger.info(
+        "Retrieved %d relevant chunks for query: '%s'",
+        len(top_chunks),
+        query,
+    )
 
     return top_chunks
 

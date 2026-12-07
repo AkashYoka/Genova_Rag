@@ -383,6 +383,69 @@ def _migrate_schema():
                 logger.warning(
                     "Migration skipped (may already exist): %s.%s", table, column
                 )
+
+    # Migrate chat_sessions — conversation context compaction columns
+    try:
+        existing_session_columns = {
+            c["name"] for c in inspector.get_columns("chat_sessions")
+        }
+    except Exception:
+        existing_session_columns = set()
+    session_migrations = [
+        (
+            "chat_sessions",
+            "context_summary",
+            "ALTER TABLE chat_sessions ADD COLUMN context_summary LONGTEXT",
+        ),
+        (
+            "chat_sessions",
+            "context_summary_version",
+            "ALTER TABLE chat_sessions ADD COLUMN context_summary_version INT NOT NULL DEFAULT 0",
+        ),
+        (
+            "chat_sessions",
+            "context_summary_upto_message_id",
+            "ALTER TABLE chat_sessions ADD COLUMN context_summary_upto_message_id CHAR(36)",
+        ),
+        (
+            "chat_sessions",
+            "context_summary_message_count",
+            "ALTER TABLE chat_sessions ADD COLUMN context_summary_message_count INT",
+        ),
+        (
+            "chat_sessions",
+            "context_tokens_before",
+            "ALTER TABLE chat_sessions ADD COLUMN context_tokens_before INT",
+        ),
+        (
+            "chat_sessions",
+            "context_tokens_after",
+            "ALTER TABLE chat_sessions ADD COLUMN context_tokens_after INT",
+        ),
+        (
+            "chat_sessions",
+            "context_summary_updated_at",
+            "ALTER TABLE chat_sessions ADD COLUMN context_summary_updated_at DATETIME(6)",
+        ),
+    ]
+    for table, column, ddl in session_migrations:
+        if column not in existing_session_columns:
+            try:
+                with engine.begin() as conn:
+                    # SQLite: LONGTEXT/DATETIME(6) → TEXT/DATETIME via dialect
+                    safe_ddl = ddl
+                    if not is_mysql:
+                        safe_ddl = (
+                            ddl.replace("LONGTEXT", "TEXT")
+                            .replace("DATETIME(6)", "DATETIME")
+                            .replace("INT NOT NULL DEFAULT 0", "INTEGER DEFAULT 0")
+                        )
+                    conn.execute(text(safe_ddl))
+                logger.info("Migration: added column %s.%s", table, column)
+            except Exception:
+                logger.warning(
+                    "Migration skipped (may already exist): %s.%s", table, column
+                )
     
     # Ensure index exists on session_id
     _ensure_index("chat_messages", "ix_chat_messages_session_id", "session_id")

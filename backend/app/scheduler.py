@@ -107,6 +107,26 @@ def start_scheduler():
     except Exception as e:
         logger.warning("Could not schedule cleanup jobs: %s", e)
 
+    try:
+        from app.services.ai_tracing import cleanup_expired_traces
+
+        _scheduler.add_job(
+            cleanup_expired_traces,
+            trigger=IntervalTrigger(hours=24),
+            id="cleanup_expired_ai_traces",
+            name="Purge AI traces beyond retention window",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=600,
+        )
+        logger.info(
+            "AI trace retention cleanup scheduled daily (AI_TRACE_RETENTION_DAYS=%s)",
+            getattr(settings, "AI_TRACE_RETENTION_DAYS", 30),
+        )
+    except Exception as e:
+        logger.warning("Could not schedule AI trace cleanup: %s", e)
+
     _scheduler.start()
     return _scheduler
 

@@ -248,6 +248,105 @@ def is_chat_memory_question(question: str) -> bool:
     return any(rx.search(q) for rx in _MEMORY_REGEX)
 
 
+_EVIDENCE_MARKERS = (
+    "dosage",
+    "dose",
+    "dosing",
+    "numerical value",
+    "numerical values",
+    "exception",
+    "exceptions",
+    "contraindication",
+    "warning",
+    "warnings",
+    "evidence",
+    "source",
+    "sources",
+    "citation",
+    "citations",
+    "page ",
+    "from the document",
+    "in the document",
+    "which document",
+    "what document",
+    "the first document",
+    "the second document",
+    "two documents",
+    "both documents",
+    "compare the",
+    "comparison",
+    "conflict",
+    "conflicting",
+    "difference between",
+    "differences between",
+    "retrieve the original",
+    "original source",
+    "original evidence",
+    "show me the original",
+    "supporting evidence",
+    "what did the",
+    "what does the label",
+    "prescribing",
+)
+
+_EVIDENCE_REGEX = (
+    re.compile(
+        r"\b(what|which)\s+(was|is|were|are)\s+the\s+"
+        r"(dosage|dose|value|number|exception|warning|evidence|source|document)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(compare|contrast)\b.+\b(document|pdf|source|label)s?\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(evidence|source|citation|page)\b.+\b(previous|earlier|before|prior)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(previous|earlier|prior)\b.+\b(dosage|dose|value|exception|conclusion)\b"
+        r".+\b(document|pdf|source|label)?",
+        re.I,
+    ),
+    re.compile(
+        r"\b(conclude|conclusion|concluded)\b.+\b(document|pdf|source|label)\b",
+        re.I,
+    ),
+    re.compile(
+        r"\b(document|pdf|label)\b.+\b(say|said|state|stated|mention|mentioned)\b",
+        re.I,
+    ),
+)
+
+
+def requires_document_evidence(question: str) -> bool:
+    """True when a follow-up still needs RAG / source recovery.
+
+    Distinguishes pure conversational recall ("what did I ask earlier?") from
+    document-grounded history questions ("what dosage did we discuss?").
+    """
+    q = (question or "").lower().strip()
+    if not q:
+        return False
+    if is_document_oriented_question(q):
+        return True
+    if is_self_contained_grounded_question(q):
+        return True
+    if any(m in q for m in _EVIDENCE_MARKERS):
+        return True
+    return any(rx.search(q) for rx in _EVIDENCE_REGEX)
+
+
+def is_pure_conversation_recall(question: str) -> bool:
+    """True for meta questions about the chat itself (no document evidence needed)."""
+    q = (question or "").lower().strip()
+    if not q:
+        return False
+    if requires_document_evidence(q):
+        return False
+    return is_chat_memory_question(q) or is_personal_fact_statement(q)
+
+
 def is_conversation_followup(question: str) -> bool:
     """Heuristic: question likely depends on prior turns (not only memory phrases)."""
     q = (question or "").lower().strip()
@@ -424,8 +523,15 @@ def classify_query_intent(
     6. Otherwise general (may still retrieve when no attach).
 
     Important: lexical overlap with prior turns (``history_likely_answers``) must
-    NOT force ``CHAT_MEMORY`` when a PDF is attached. That path skips retrieval
-    Chat history is still injected into the RAG prompt for DOCUMENT/HYBRID turns.
+    NOT force ``CHAT_MEMORY`` when a PDF is attached, or when the turn is a
+    self-contained grounded / document lookup without attachments (whole-corpus
+    search). That path skips retrieval and answers from chat only.
+
+    Evidence-seeking follow-ups ("what dosage did we discuss?", "compare the
+    two documents earlier", "retrieve original evidence") must remain
+    DOCUMENT/HYBRID even when memory markers also match.
+    Chat history is still injected into the RAG prompt for DOCUMENT/HYBRID turns
+    when ``should_inject_prompt_history`` allows it.
     """
     q = (question or "").strip()
     if not q:
@@ -440,30 +546,47 @@ def classify_query_intent(
     followup = is_conversation_followup(q)
     has_history = bool(chat_history)
     personal_fact = is_personal_fact_statement(q)
+    grounded = is_self_contained_grounded_question(q)
+    needs_evidence = requires_document_evidence(q)
 
-    # Explicit conversation-meta / personal teaching beats attached PDFs.
-    if memory_q or personal_fact:
+    # Pure conversational recall / personal teaching — no retrieval.
+    # Evidence-seeking memory phrases must NOT skip RAG.
+    if personal_fact and not needs_evidence:
+        return QueryIntent.CHAT_MEMORY
+    if memory_q and not needs_evidence:
         return QueryIntent.CHAT_MEMORY
 
     # History overlap with an attached PDF → keep RAG (citations).
     # Use HYBRID when the turn also looks like a follow-up / doc-grounded ask.
+    # Without an attachment, overlap alone must NOT skip corpus retrieve for a
+    # new self-contained case (e.g. fresh IgE/weight dosing ask after prior
+    # Xolair turns share tokens like asthma / dose / IgE).
     if history_hit:
         if has_attach:
-            if doc_q or followup:
+            if doc_q or followup or needs_evidence:
                 return QueryIntent.HYBRID
             return QueryIntent.DOCUMENT
+        if grounded or doc_q or needs_evidence:
+            return QueryIntent.HYBRID if (followup or memory_q) else QueryIntent.DOCUMENT
+        # Overlap without evidence cues → chat memory only.
         return QueryIntent.CHAT_MEMORY
 
     if has_attach:
         if followup and has_history and not doc_q:
             # Ambiguous follow-up with a PDF open — use both.
             return QueryIntent.HYBRID
+        if needs_evidence and has_history:
+            return QueryIntent.HYBRID
         return QueryIntent.DOCUMENT
 
-    if doc_q:
+    if doc_q or grounded:
         return QueryIntent.DOCUMENT
+
+    if needs_evidence and has_history:
+        return QueryIntent.HYBRID
 
     if followup and has_history:
+        # Pure anaphora about the chat (no evidence cues) can stay memory-only.
         return QueryIntent.CHAT_MEMORY
 
     return QueryIntent.GENERAL
@@ -601,38 +724,139 @@ def is_personal_fact_statement(question: str) -> bool:
     return bool(_PERSONAL_FACT_RE.search(q))
 
 
+def _db_user_statements(
+    *,
+    db: Optional[Session],
+    user_id: Optional[str],
+    session_id: Optional[str],
+) -> Optional[List[str]]:
+    """Load original user turns from chat_messages (ignores compacted prompt view)."""
+    if db is None or not user_id or not session_id:
+        return None
+    try:
+        rows = load_session_messages(
+            db, user_id=str(user_id), session_id=str(session_id), limit=DEFAULT_SCAN_LIMIT
+        )
+        dicts = messages_to_dicts(rows, include_sources=False)
+        return _user_statements(dicts)
+    except Exception:
+        logger.debug("DB user-statement load failed", exc_info=True)
+        return None
+
+
+def _db_first_user_message(
+    *,
+    db: Optional[Session],
+    user_id: Optional[str],
+    session_id: Optional[str],
+) -> Optional[str]:
+    """Earliest user message from chat_messages — never from compacted prompt history."""
+    if db is None or not user_id or not session_id:
+        return None
+    try:
+        row = (
+            db.query(ChatMessage)
+            .filter(
+                ChatMessage.session_id == str(session_id),
+                ChatMessage.user_id == str(user_id),
+                ChatMessage.role == "user",
+            )
+            .order_by(ChatMessage.created_at.asc(), ChatMessage.id.asc())
+            .first()
+        )
+        if row is None:
+            return None
+        content = (row.content or "").strip()
+        return content or None
+    except Exception:
+        logger.debug("DB first-user-message load failed", exc_info=True)
+        return None
+
+
+def _db_last_user_message(
+    *,
+    db: Optional[Session],
+    user_id: Optional[str],
+    session_id: Optional[str],
+    exclude_content: Optional[str] = None,
+) -> Optional[str]:
+    """Most recent prior user message from chat_messages (optionally skip current ask)."""
+    if db is None or not user_id or not session_id:
+        return None
+    try:
+        rows = (
+            db.query(ChatMessage)
+            .filter(
+                ChatMessage.session_id == str(session_id),
+                ChatMessage.user_id == str(user_id),
+                ChatMessage.role == "user",
+            )
+            .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
+            .limit(8)
+            .all()
+        )
+        exclude = (exclude_content or "").strip()
+        for row in rows:
+            content = (row.content or "").strip()
+            if not content:
+                continue
+            if exclude and content == exclude:
+                continue
+            return content
+        return None
+    except Exception:
+        logger.debug("DB last-user-message load failed", exc_info=True)
+        return None
+
+
 def resolve_deterministic_memory_answer(
     question: str,
     chat_history: Optional[Sequence[Dict[str, Any]]],
+    *,
+    db: Optional[Session] = None,
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> Optional[str]:
     """
     Answer high-confidence conversation-meta questions without an LLM call.
 
     Treats the first/last *user turn* as the answer even when it is a statement
     rather than an interrogative (users often say "first question" loosely).
+
+    When ``db`` + ``session_id`` + ``user_id`` are provided, first/last turns are
+    read from original ``chat_messages`` rows — never from compacted prompt history.
     """
-    statements = _user_statements(chat_history)
     q = (question or "").strip()
     if not q:
         return None
 
     if _FIRST_USER_TURN_RE.search(q):
-        if not statements:
+        first = _db_first_user_message(db=db, user_id=user_id, session_id=session_id)
+        if first is None:
+            statements = _user_statements(chat_history)
+            first = statements[0] if statements else None
+        if not first:
             return (
                 "There are no earlier user messages in this conversation yet."
             )
-        first = statements[0]
         return f'Your first message in this conversation was: "{first}"'
 
     if _LAST_USER_TURN_RE.search(q):
-        if not statements:
+        last = _db_last_user_message(
+            db=db, user_id=user_id, session_id=session_id, exclude_content=q
+        )
+        if last is None:
+            statements = _user_statements(chat_history)
+            # Drop the current ask if it already landed in prompt history.
+            filtered = [s for s in statements if s.strip() != q]
+            last = filtered[-1] if filtered else None
+        if not last:
             return (
                 "There are no earlier user messages in this conversation yet."
             )
-        last = statements[-1]
         return f'Your previous message in this conversation was: "{last}"'
 
-    if is_personal_fact_statement(q) and not statements:
+    if is_personal_fact_statement(q) and not _user_statements(chat_history):
         # Brand-new personal fact with empty history — acknowledge; do not RAG.
         return (
             "Got it — I'll remember that for this conversation. "
@@ -640,6 +864,47 @@ def resolve_deterministic_memory_answer(
         )
 
     return None
+
+
+def is_historical_conclusion_question(question: str) -> bool:
+    """True when the user asks for an earlier comparison/conclusion from the chat."""
+    q = (question or "").lower().strip()
+    if not q:
+        return False
+    if re.search(
+        r"\b(conclusion|concluded|conclude)\b.+\b(earlier|previous|prior|before|discussed)\b",
+        q,
+    ):
+        return True
+    if re.search(
+        r"\b(earlier|previous|prior)\b.+\b(conclusion|comparison|compare)\b",
+        q,
+    ):
+        return True
+    if re.search(
+        r"\b(cross[- ]document|across documents|between (the )?documents)\b.+\b"
+        r"(conclusion|comparison|compare|differ|difference)\b",
+        q,
+    ):
+        return True
+    if "main conclusion" in q or "what did we conclude" in q:
+        return True
+    return False
+
+
+def is_historical_numerical_recall(question: str) -> bool:
+    """True when asking for numbers discussed earlier in the conversation."""
+    q = (question or "").lower().strip()
+    if not q:
+        return False
+    if not re.search(r"\b(numerical|number|numbers|dosage|dose|doses|value|values)\b", q):
+        return False
+    return bool(
+        re.search(
+            r"\b(earlier|previous|prior|before|we (extracted|identified|discussed)|from our)\b",
+            q,
+        )
+    )
 
 
 def build_prompt_history(
@@ -653,33 +918,58 @@ def build_prompt_history(
     Build a prompt history block from DB-backed messages.
 
     Strategy:
+    - If a compacted conversation memory message is present, emit it first.
     - Keep the most recent ``recent_limit`` messages nearly verbatim.
-    - From older user turns, keep short factual statements in a digest so
-      long conversations do not lose early facts under a hard window cut.
+    - From older user turns (when no LLM memory), keep short factual statements
+      in a digest so long conversations do not lose early facts under a cut.
     """
     if not messages:
         return ""
 
-    cleaned: List[Dict[str, str]] = []
+    cleaned: List[Dict[str, Any]] = []
     for m in messages:
         role = normalize_role(m.get("role"))
         content = (m.get("content") or "").strip()
         if not content:
             continue
-        cleaned.append({"role": role, "content": content})
+        item: Dict[str, Any] = {"role": role, "content": content}
+        if m.get("_compacted_memory"):
+            item["_compacted_memory"] = True
+        cleaned.append(item)
 
     if not cleaned:
         return ""
 
-    recent = cleaned[-recent_limit:]
-    older = cleaned[:-recent_limit] if len(cleaned) > recent_limit else []
+    memory_msg = None
+    rest = cleaned
+    if cleaned and (
+        cleaned[0].get("_compacted_memory")
+        or str(cleaned[0].get("content") or "").startswith("[Conversation memory]")
+    ):
+        memory_msg = cleaned[0]
+        rest = cleaned[1:]
+
+    recent = rest[-recent_limit:] if rest else []
+    older = rest[:-recent_limit] if len(rest) > recent_limit else []
 
     lines: List[str] = [
         "Previous conversation (context only — answer the CURRENT question; "
-        "do not mix in unrelated earlier topics unless asked):"
+        "do not mix in unrelated earlier topics unless asked). "
+        "Conversation memory is continuity only — NOT verified source evidence. "
+        "Do not invent prior conclusions when memory is incomplete. "
+        "Document-specific claims, numbers, and comparisons require retrieved "
+        "document chunks; cite those chunks, not the memory block alone:"
     ]
 
-    if older:
+    if memory_msg:
+        mem = memory_msg["content"]
+        # Memory can be long; keep within a soft slice of the char budget.
+        mem_cap = max(1200, min(max_chars_per_msg * 4, char_budget // 2))
+        if len(mem) > mem_cap:
+            mem = mem[: mem_cap - 3].rstrip() + "..."
+        lines.append(mem)
+
+    if older and not memory_msg:
         facts: List[str] = []
         for m in older:
             if m["role"] != "user":
@@ -705,7 +995,7 @@ def build_prompt_history(
         if used + len(line) + 1 > char_budget:
             lines.append(
                 "(Older recent turns omitted to fit the context window; "
-                "earlier facts above still apply.)"
+                "conversation memory / earlier facts above still apply.)"
             )
             break
         lines.append(line)
@@ -721,12 +1011,105 @@ def load_prompt_history(
     session_id: str,
     recent_limit: int = DEFAULT_RECENT_LIMIT,
     scan_limit: int = DEFAULT_SCAN_LIMIT,
+    llm_provider: Optional[str] = None,
 ) -> tuple[List[Dict[str, Any]], str]:
-    """Load session messages and return (dicts, formatted prompt history)."""
+    """Load session messages and return (dicts, formatted prompt history).
+
+    Applies token-budget compaction when enabled so long sessions inject a
+    structured conversation memory plus recent turns instead of overflowing.
+    """
+    try:
+        from app.services.ai_tracing import begin_step, end_step
+
+        hist_step = begin_step(
+            "history_loaded",
+            input_summary=f"session={session_id} scan_limit={scan_limit}",
+        )
+    except Exception:
+        hist_step = None
+
     rows = load_session_messages(
         db, user_id=user_id, session_id=session_id, limit=scan_limit
     )
     dicts = messages_to_dicts(rows, include_sources=True)
+
+    if hist_step is not None:
+        try:
+            from app.services.ai_tracing import end_step
+
+            if isinstance(getattr(hist_step, "metadata", None), dict):
+                hist_step.metadata["message_count"] = len(dicts)
+            end_step(
+                hist_step,
+                status="success",
+                output_summary=f"messages={len(dicts)}",
+            )
+        except Exception:
+            pass
+
+    compact_step = None
+    try:
+        from app.config import get_settings
+        from app.services.context_compaction import maybe_compact_session_history
+
+        settings = get_settings()
+        compact_recent = int(
+            getattr(settings, "CONTEXT_RECENT_MESSAGES", recent_limit) or recent_limit
+        )
+        try:
+            from app.services.ai_tracing import begin_step
+
+            compact_step = begin_step(
+                "context_compaction",
+                input_summary=f"messages={len(dicts)}",
+            )
+        except Exception:
+            compact_step = None
+
+        dicts, compact_stats = maybe_compact_session_history(
+            db,
+            user_id=user_id,
+            session_id=session_id,
+            messages=dicts,
+            llm_provider=llm_provider,
+        )
+        recent_limit = compact_recent
+        try:
+            from app.services.ai_tracing import end_step, record_compaction
+
+            record_compaction(compact_stats)
+            if compact_step is not None:
+                if isinstance(getattr(compact_step, "metadata", None), dict):
+                    for key in (
+                        "triggered",
+                        "tokens_before",
+                        "tokens_after",
+                        "utilization",
+                        "compression_ratio",
+                    ):
+                        if key in compact_stats:
+                            compact_step.metadata[key] = compact_stats.get(key)
+                end_step(
+                    compact_step,
+                    status="success",
+                    output_summary=(
+                        "triggered"
+                        if compact_stats.get("triggered")
+                        else "skipped"
+                    ),
+                )
+        except Exception:
+            pass
+    except Exception as exc:
+        logger.warning("Context compaction skipped: %s", exc)
+        try:
+            from app.services.ai_tracing import end_step
+
+            if compact_step is not None:
+                end_step(compact_step, status="failed", error=exc)
+        except Exception:
+            pass
+
     formatted = build_prompt_history(dicts, recent_limit=recent_limit)
     return dicts, formatted
 

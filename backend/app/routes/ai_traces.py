@@ -16,6 +16,7 @@ from app.database import get_db
 from app.exceptions import NotFoundException
 from app.models import AITrace, User
 from app.schemas import (
+    AIMonitoringResponse,
     AITraceDetailResponse,
     AITraceFeedbackLink,
     AITraceListItem,
@@ -25,8 +26,113 @@ from app.schemas import (
     AITraceStepOut,
     AITraceSummaryStats,
 )
+from app.services.ai_monitoring import build_ai_monitoring
 
-router = APIRouter(prefix="/admin/ai-traces", tags=["Admin AI Traces"])
+router = APIRouter(prefix="/admin", tags=["Admin AI Traces"])
+
+
+_STAGE_LABELS = (
+    ("embed_ms", "Query embedding"),
+    ("chroma_bm25_parallel_ms", "ChromaDB + BM25 (parallel wall)"),
+    ("chroma_ms", "ChromaDB retrieval"),
+    ("bm25_ms", "BM25 retrieval"),
+    ("table_boost_dedupe_ms", "Dedup / table boost"),
+    ("soft_delete_filter_ms", "Soft-delete filter"),
+    ("rerank_ms", "Cohere reranking"),
+    ("diversify_ms", "Diversification"),
+    ("adjacent_expand_ms", "Adjacent chunk expansion"),
+    ("table_hydrate_ms", "Table / SQL hydration"),
+    ("total_ms", "Retrieval total"),
+)
+
+
+def _stage_timeline_from_metadata(meta: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build a parallel-aware stage timeline from retrieval_stages_ms."""
+    stages = meta.get("retrieval_stages_ms") or {}
+    if not isinstance(stages, dict) or not stages:
+        return []
+    timeline: List[Dict[str, Any]] = []
+    parallel = stages.get("chroma_bm25_parallel_ms")
+    skip_chroma_bm25 = parallel is not None
+    for key, label in _STAGE_LABELS:
+        if key not in stages or stages.get(key) is None:
+            continue
+        if skip_chroma_bm25 and key in ("chroma_ms", "bm25_ms"):
+            # Keep raw values but mark as overlapping components.
+            timeline.append(
+                {
+                    "name": f"{label} (overlapping)",
+                    "duration_ms": float(stages[key]),
+                    "parallel": True,
+                    "key": key,
+                }
+            )
+            continue
+        timeline.append(
+            {
+                "name": label,
+                "duration_ms": float(stages[key]),
+                "parallel": key == "chroma_bm25_parallel_ms",
+                "key": key,
+            }
+        )
+    compaction = meta.get("compaction") or {}
+    if isinstance(compaction, dict) and compaction.get("triggered"):
+        summarizer = compaction.get("summarizer") or {}
+        timeline.insert(
+            0,
+            {
+                "name": "Context compaction",
+                "duration_ms": (
+                    float(summarizer["latency_ms"])
+                    if isinstance(summarizer, dict)
+                    and summarizer.get("latency_ms") is not None
+                    else None
+                ),
+                "parallel": False,
+                "key": "compaction",
+                "tokens_before": compaction.get("tokens_before"),
+                "tokens_after": compaction.get("tokens_after"),
+            },
+        )
+    return timeline
+
+
+@router.get(
+    "/ai-monitoring",
+    response_model=AIMonitoringResponse,
+    summary="AI performance monitoring overview",
+)
+def ai_monitoring_overview(
+    start: Optional[str] = Query(None),
+    end: Optional[str] = Query(None),
+    provider: Optional[str] = Query(None, max_length=32),
+    request_type: Optional[str] = Query(None, max_length=64),
+    status: Optional[str] = Query(None, max_length=32),
+    user_id: Optional[str] = Query(None, max_length=64),
+    db: Session = Depends(get_db),
+    admin: User = Depends(get_current_admin),
+    request: Request = None,
+):
+    """Aggregate usage, latency, cost, compaction, and reliability from traces."""
+    _ = admin  # auth gate
+    data = build_ai_monitoring(
+        db,
+        start=_parse_bound(start, end_of_day=False),
+        end=_parse_bound(end, end_of_day=True),
+        provider=provider,
+        request_type=request_type,
+        status=status,
+        user_id=user_id,
+    )
+    if getattr(get_settings(), "AI_TRACE_AUDIT_ACCESS", True):
+        audit_log(
+            action="admin.ai_monitoring.view",
+            user_id=str(admin.id),
+            resource="ai-monitoring",
+            ip_address=_client_ip(request),
+        )
+    return AIMonitoringResponse(**data)
 
 
 def _parse_bound(value: Optional[str], *, end_of_day: bool) -> Optional[datetime]:
@@ -62,8 +168,17 @@ def _client_ip(request: Optional[Request]) -> Optional[str]:
     return request.client.host if request.client else None
 
 
+def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
+    """Ensure datetimes are timezone-aware UTC for correct client display."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 @router.get(
-    "",
+    "/ai-traces",
     response_model=AITraceListResponse,
     summary="List AI processing traces",
 )
@@ -184,7 +299,7 @@ def list_ai_traces(
             question=row.question or "",
             request_type=row.request_type or "rag",
             status=row.status or "success",
-            created_at=row.created_at,
+            created_at=_as_utc(row.created_at),
             duration_ms=row.duration_ms,
             total_tokens=row.total_tokens,
             retrieved_chunk_count=row.retrieved_chunk_count,
@@ -221,7 +336,7 @@ def list_ai_traces(
 
 
 @router.get(
-    "/{trace_id}",
+    "/ai-traces/{trace_id}",
     response_model=AITraceDetailResponse,
     summary="Get AI processing trace detail",
 )
@@ -255,8 +370,8 @@ def get_ai_trace(
             sequence=s.sequence,
             name=s.name,
             status=s.status,
-            started_at=s.started_at,
-            finished_at=s.finished_at,
+            started_at=_as_utc(s.started_at),
+            finished_at=_as_utc(s.finished_at),
             duration_ms=s.duration_ms,
             input_summary=s.input_summary,
             output_summary=s.output_summary,
@@ -324,16 +439,42 @@ def get_ai_trace(
             feedback=f.feedback,
             reason=f.reason,
             comment=f.comment,
-            created_at=f.created_at,
+            created_at=_as_utc(f.created_at),
         )
         for f in (row.feedback_links or [])
     ]
+
+    meta = _loads(row.metadata_json) or {}
+    if not isinstance(meta, dict):
+        meta = {}
 
     duration_breakdown = [
         {"name": s.name, "duration_ms": s.duration_ms, "status": s.status}
         for s in steps
         if s.duration_ms is not None
     ]
+    # Prefer granular retrieval stages when present (parallel-aware).
+    stage_timeline = _stage_timeline_from_metadata(meta)
+    for part in stage_timeline:
+        if part.get("duration_ms") is None:
+            continue
+        duration_breakdown.append(
+            {
+                "name": part["name"],
+                "duration_ms": part["duration_ms"],
+                "status": "success",
+                "parallel": bool(part.get("parallel")),
+            }
+        )
+    for call in llm_calls:
+        if call.latency_ms is not None:
+            duration_breakdown.append(
+                {
+                    "name": f"LLM generation ({call.provider or '?'})",
+                    "duration_ms": call.latency_ms,
+                    "status": call.status or "success",
+                }
+            )
     duration_breakdown.sort(key=lambda x: -(x.get("duration_ms") or 0))
 
     if getattr(get_settings(), "AI_TRACE_AUDIT_ACCESS", True):
@@ -357,9 +498,9 @@ def get_ai_trace(
         status=row.status or "success",
         early_exit=bool(row.early_exit),
         early_exit_reason=row.early_exit_reason,
-        started_at=row.started_at,
-        finished_at=row.finished_at,
-        created_at=row.created_at,
+        started_at=_as_utc(row.started_at),
+        finished_at=_as_utc(row.finished_at),
+        created_at=_as_utc(row.created_at),
         duration_ms=row.duration_ms,
         input_tokens=row.input_tokens,
         output_tokens=row.output_tokens,
@@ -372,10 +513,11 @@ def get_ai_trace(
         final_answer_status=row.final_answer_status,
         error_summary=row.error_summary,
         warnings=_loads(row.warnings_json) or [],
-        metadata=_loads(row.metadata_json) or {},
+        metadata=meta,
         steps=steps,
         retrievals=retrievals,
         llm_calls=llm_calls,
         feedback=feedback,
         duration_breakdown=duration_breakdown,
+        stage_timeline=stage_timeline,
     )

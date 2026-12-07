@@ -20,7 +20,7 @@ import json
 import re
 import time
 from contextlib import contextmanager
-from typing import List, Dict, Any, Optional, Generator, Tuple, Iterator
+from typing import List, Dict, Any, Optional, Generator, Tuple, Iterator, Sequence
 
 from langchain_classic.agents import create_react_agent, AgentExecutor
 from langchain_core.prompts import PromptTemplate
@@ -298,14 +298,21 @@ def _format_chat_history(
     OUT includes a Previous conversation header with User/Assistant lines.
 
     For the first question in a new session, history is empty → "".
+    When compaction has run, ``messages`` may start with a conversation-memory
+    block followed by recent verbatim turns.
     """
     if not messages:
         return ""
+    from app.config import get_settings
     from app.services.conversation_memory import build_prompt_history
 
+    settings = get_settings()
+    recent = int(
+        getattr(settings, "CONTEXT_RECENT_MESSAGES", None) or max_turns or 24
+    )
     return build_prompt_history(
         messages,
-        recent_limit=max_turns,
+        recent_limit=max(4, min(recent, max_turns)),
         max_chars_per_msg=max_chars,
     )
 
@@ -983,6 +990,8 @@ def _try_special_turn_answer(
     *,
     has_attach: bool,
     llm_provider: Optional[str] = None,
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Handle capability and chat-memory turns before any retrieve/graph call.
@@ -1012,6 +1021,8 @@ def _try_special_turn_answer(
             chat_history,
             llm_provider=llm_provider,
             prior_sources=prior,
+            user_id=user_id,
+            session_id=session_id,
         )
     return None
 
@@ -1083,17 +1094,294 @@ def _capability_answer(
     return result
 
 
+def _memory_text_from_chat_history(
+    chat_history: Optional[List[Dict[str, Any]]],
+) -> Optional[str]:
+    try:
+        from app.services.context_compaction import memory_text_from_history
+    except Exception:
+        return None
+    return memory_text_from_history(chat_history)
+
+
+def _session_context_summary(
+    *,
+    user_id: Optional[str],
+    session_id: Optional[str],
+) -> Optional[str]:
+    """Load raw ChatSession.context_summary (structured JSON), not prompt prose."""
+    if not user_id or not session_id:
+        return None
+    try:
+        from app.database import SessionLocal
+        from app.models import ChatSession
+
+        db = SessionLocal()
+        try:
+            row = (
+                db.query(ChatSession)
+                .filter(
+                    ChatSession.id == session_id,
+                    ChatSession.user_id == user_id,
+                )
+                .first()
+            )
+            text = str(getattr(row, "context_summary", None) or "").strip()
+            return text or None
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.debug("Session context_summary load failed: %s", exc)
+        return None
+
+
+def _authoritative_memory_text(
+    chat_history: Optional[List[Dict[str, Any]]],
+    *,
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> Optional[str]:
+    """Prefer DB structured summary; fall back to prompt history memory blob."""
+    raw = _session_context_summary(user_id=user_id, session_id=session_id)
+    if raw:
+        return raw
+    return _memory_text_from_chat_history(chat_history)
+
+
+def _memory_scope_purpose(question: str) -> str:
+    from app.services.conversation_memory import (
+        is_historical_conclusion_question,
+        is_historical_numerical_recall,
+    )
+
+    if is_historical_conclusion_question(question):
+        return "conclusion"
+    if is_historical_numerical_recall(question):
+        return "numerical"
+    return "general"
+
+
+_UUID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.I,
+)
+
+
+def _memory_filenames_from_history(
+    chat_history: Optional[List[Dict[str, Any]]],
+    *,
+    purpose: str = "general",
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> List[str]:
+    """Filenames from structured memory scoped by question purpose."""
+    mem = _authoritative_memory_text(
+        chat_history, user_id=user_id, session_id=session_id
+    )
+    if not mem:
+        return []
+    try:
+        from app.services.context_compaction import document_scope_from_memory
+    except Exception:
+        return []
+    scope = document_scope_from_memory(mem, purpose=purpose)
+    return list(scope.get("filenames") or [])[:12]
+
+
+def _resolve_owned_document_ids_by_name(
+    user_id: str,
+    filenames: Sequence[str],
+    known_ids: Optional[Sequence[str]] = None,
+    *,
+    authorized_document_ids: Optional[List[str]] = None,
+) -> List[str]:
+    """Map remembered filenames/ids to owned Document rows (security-aware)."""
+    resolved: List[str] = []
+    seen: set = set()
+
+    def _take(doc_id: Any) -> None:
+        raw = str(doc_id or "").strip()
+        # Ignore filename stubs mistakenly stored as document_id in memory JSON.
+        if not raw or raw in seen or not _UUID_RE.match(raw):
+            return
+        seen.add(raw)
+        resolved.append(raw)
+
+    for kid in known_ids or []:
+        _take(kid)
+
+    names = [str(n).strip() for n in (filenames or []) if str(n or "").strip()]
+    if not names and not resolved:
+        return []
+
+    auth: Optional[set] = None
+    if authorized_document_ids is not None:
+        auth = {str(x) for x in authorized_document_ids if x}
+        resolved = [d for d in resolved if d in auth]
+        seen = set(resolved)
+
+    if not names:
+        return resolved
+
+    try:
+        from app.database import SessionLocal
+        from app.models import Document
+        from sqlalchemy import func, or_
+
+        db = SessionLocal()
+        try:
+            lowered = [n.lower() for n in names]
+            rows = (
+                db.query(Document)
+                .filter(
+                    Document.user_id == user_id,
+                    or_(
+                        func.lower(Document.original_name).in_(lowered),
+                        func.lower(Document.filename).in_(lowered),
+                    ),
+                )
+                .all()
+            )
+            # Prefer exact original_name matches in the remembered order.
+            by_name: Dict[str, str] = {}
+            for row in rows:
+                for candidate in (
+                    (row.original_name or "").strip().lower(),
+                    (row.filename or "").strip().lower(),
+                ):
+                    if candidate and candidate not in by_name:
+                        by_name[candidate] = str(row.id)
+            for name in names:
+                doc_id = by_name.get(name.lower())
+                if not doc_id:
+                    continue
+                if auth is not None and doc_id not in auth:
+                    continue
+                _take(doc_id)
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("Memory document-id resolve failed: %s", exc)
+    return resolved
+
+
+def _memory_constrained_document_ids(
+    question: str,
+    chat_history: Optional[List[Dict[str, Any]]],
+    user_id: str,
+    *,
+    session_id: Optional[str] = None,
+    authorized_document_ids: Optional[List[str]] = None,
+) -> List[str]:
+    """Hard document scope from structured memory for unattached follow-ups."""
+    mem = _authoritative_memory_text(
+        chat_history, user_id=user_id, session_id=session_id
+    )
+    if not mem:
+        return []
+    try:
+        from app.services.context_compaction import document_scope_from_memory
+    except Exception:
+        return []
+    purpose = _memory_scope_purpose(question)
+    scope = document_scope_from_memory(mem, purpose=purpose)
+    return _resolve_owned_document_ids_by_name(
+        user_id,
+        scope.get("filenames") or [],
+        scope.get("document_ids") or [],
+        authorized_document_ids=authorized_document_ids,
+    )
+
+
+def _retrieval_query_with_memory(
+    question: str,
+    chat_history: Optional[List[Dict[str, Any]]],
+    *,
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> str:
+    """Expand retrieval query with remembered document names when helpful."""
+    q = (question or "").strip()
+    names = _memory_filenames_from_history(
+        chat_history,
+        purpose=_memory_scope_purpose(question),
+        user_id=user_id,
+        session_id=session_id,
+    )
+    if not names:
+        return q
+    # Soft expansion only — does not bypass ownership or force filters.
+    hint = " ".join(names[:6])
+    if hint.lower() in q.lower():
+        return q
+    return f"{q}\n\nRelevant documents discussed earlier: {hint}"
+
+
+def _conclusion_priority_block(
+    question: str,
+    chat_history: Optional[List[Dict[str, Any]]],
+    *,
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
+) -> str:
+    """Authoritative prior conclusions for historical-conclusion follow-ups."""
+    try:
+        from app.services.conversation_memory import is_historical_conclusion_question
+        from app.services.context_compaction import format_conclusions_for_prompt
+    except Exception:
+        return ""
+    if not is_historical_conclusion_question(question):
+        return ""
+    mem = _authoritative_memory_text(
+        chat_history, user_id=user_id, session_id=session_id
+    )
+    if not mem:
+        return ""
+    block = format_conclusions_for_prompt(mem)
+    if not block:
+        return ""
+    return (
+        f"{block}\n\n"
+        "Answer the user's historical-conclusion question by restating the "
+        "recorded conclusion(s) above first. Use retrieved chunks only to "
+        "verify or cite those conclusions from the listed documents. "
+        "Do not replace the recorded conclusion with unrelated retrieved content.\n"
+    )
+
+
 def _chat_memory_answer(
     question: str,
     chat_history: Optional[List[Dict[str, str]]] = None,
     *,
     llm_provider: Optional[str] = None,
     prior_sources: Optional[List[Dict[str, Any]]] = None,
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Answer from chat history only — no corpus retrieval / no document sources."""
     from app.services.conversation_memory import resolve_deterministic_memory_answer
 
-    deterministic = resolve_deterministic_memory_answer(question, chat_history)
+    db = None
+    close_db = False
+    try:
+        if user_id and session_id:
+            from app.database import SessionLocal
+
+            db = SessionLocal()
+            close_db = True
+        deterministic = resolve_deterministic_memory_answer(
+            question,
+            chat_history,
+            db=db,
+            user_id=user_id,
+            session_id=session_id,
+        )
+    finally:
+        if close_db and db is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
     if deterministic:
         return {
             "answer": deterministic,
@@ -1109,7 +1397,9 @@ def _chat_memory_answer(
         "Every prior User turn counts — including statements that are not phrased "
         "as questions. When asked for the first/previous question or message, "
         "quote that User turn verbatim. "
-        "Do not invent document facts. If the history is insufficient, say you "
+        "Conversation memory is continuity only and is NOT verified document evidence. "
+        "Do not invent document facts, dosages, or prior conclusions that are not "
+        "explicitly present in the history. If the history is insufficient, say you "
         "cannot determine the answer from this chat alone.\n\n"
         f"{history or '(No prior conversation.)'}\n\n"
         f"Current question: {question}\n\nAnswer:"
@@ -1206,13 +1496,32 @@ def _generate_answer_direct(
         chat_history,
         has_attach=has_attach,
         llm_provider=llm_provider,
+        user_id=user_id,
+        session_id=session_id,
     )
     if special is not None:
         return special
 
     attach_ids = _unique_document_ids(document_ids)
+    retrieve_document_ids = list(document_ids) if document_ids else None
+    if not attach_ids and not document_id:
+        memory_ids = _memory_constrained_document_ids(
+            question,
+            chat_history,
+            user_id,
+            session_id=session_id,
+            authorized_document_ids=authorized_document_ids,
+        )
+        if memory_ids:
+            retrieve_document_ids = memory_ids
+            logger.info(
+                "Memory-scoped retrieval docs=%s purpose=%s",
+                memory_ids[:8],
+                _memory_scope_purpose(question),
+            )
 
-    # No attachments → whole-corpus retrieve (document_ids=None).
+    # No attachments → whole-corpus retrieve (document_ids=None), unless
+    # structured memory supplies a hard document scope for follow-ups.
     # Attachments → optional summarize shortcut, else scoped retrieve.
     summarize_pack = (
         _build_attached_summarize_context(question, user_id, attach_ids)
@@ -1222,12 +1531,18 @@ def _generate_answer_direct(
     if summarize_pack:
         context, sources = summarize_pack
     else:
-        with _ai_trace_step("vector_search_hybrid_retrieval", input_summary=question[:200]):
+        retrieval_query = _retrieval_query_with_memory(
+            question, chat_history, user_id=user_id, session_id=session_id
+        )
+        with _ai_trace_step(
+            "vector_search_hybrid_retrieval",
+            input_summary=retrieval_query[:200],
+        ):
             chunks = retrieve(
-                query=question,
+                query=retrieval_query,
                 user_id=user_id,
                 document_id=document_id,
-                document_ids=document_ids,
+                document_ids=retrieve_document_ids,
                 top_k=top_k or settings.TOP_K_RERANK,
                 filters=filters,
                 authorized_document_ids=authorized_document_ids,
@@ -1248,6 +1563,8 @@ def _generate_answer_direct(
                     chat_history,
                     llm_provider=llm_provider,
                     prior_sources=_prior_sources_from_history(chat_history),
+                    user_id=user_id,
+                    session_id=session_id,
                 )
             try:
                 from app.services.ai_tracing import mark_early_exit, add_warning
@@ -1300,8 +1617,12 @@ def _generate_answer_direct(
         history = _history_for_rag_prompt(
             question, chat_history, has_attach=has_attach
         )
-        if history:
-            user_prompt = f"{history}\n\n{user_prompt}"
+        conclusion_block = _conclusion_priority_block(
+            question, chat_history, user_id=user_id, session_id=session_id
+        )
+        prefix_parts = [p for p in (conclusion_block, history) if p]
+        if prefix_parts:
+            user_prompt = "\n\n".join(prefix_parts) + f"\n\n{user_prompt}"
         try:
             from app.services.ai_tracing import record_prompt_assembly
 
@@ -1460,12 +1781,18 @@ def _generate_answer_stream_direct(
     ...
     data: {"type":"done"}
     """
+    # Emit immediately so the UI leaves "thinking" before special-turn /
+    # memory/retrieve work (those can take seconds on a cold process).
+    yield f"data: {json.dumps({'type': 'status', 'data': 'retrieving'})}\n\n"
+
     has_attach = bool(document_id or _unique_document_ids(document_ids))
     special = _try_special_turn_answer(
         question,
         chat_history,
         has_attach=has_attach,
         llm_provider=llm_provider,
+        user_id=user_id,
+        session_id=session_id,
     )
     if special is not None:
         yield f"data: {json.dumps({'type': 'sources', 'data': special.get('sources') or []})}\n\n"
@@ -1476,10 +1803,26 @@ def _generate_answer_stream_direct(
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
         return
 
-    yield f"data: {json.dumps({'type': 'status', 'data': 'retrieving'})}\n\n"
     attach_ids = _unique_document_ids(document_ids)
+    retrieve_document_ids = list(document_ids) if document_ids else None
+    if not attach_ids and not document_id:
+        memory_ids = _memory_constrained_document_ids(
+            question,
+            chat_history,
+            user_id,
+            session_id=session_id,
+            authorized_document_ids=authorized_document_ids,
+        )
+        if memory_ids:
+            retrieve_document_ids = memory_ids
+            logger.info(
+                "Memory-scoped retrieval docs=%s purpose=%s",
+                memory_ids[:8],
+                _memory_scope_purpose(question),
+            )
 
-    # No attachments → whole-corpus retrieve (document_ids=None).
+    # No attachments → whole-corpus retrieve (document_ids=None), unless
+    # structured memory supplies a hard document scope for follow-ups.
     # Attachments → optional summarize shortcut, else scoped retrieve.
     summarize_pack = (
         _build_attached_summarize_context(question, user_id, attach_ids)
@@ -1490,15 +1833,18 @@ def _generate_answer_stream_direct(
         with _ai_trace_step("attached_document_summarize"):
             context, sources = summarize_pack
     else:
+        retrieval_query = _retrieval_query_with_memory(
+            question, chat_history, user_id=user_id, session_id=session_id
+        )
         with _ai_trace_step(
             "vector_search_hybrid_retrieval",
-            input_summary=question[:200],
+            input_summary=retrieval_query[:200],
         ):
             chunks = retrieve(
-                query=question,
+                query=retrieval_query,
                 user_id=user_id,
                 document_id=document_id,
-                document_ids=document_ids,
+                document_ids=retrieve_document_ids,
                 top_k=top_k or settings.TOP_K_RERANK,
                 filters=filters,
                 authorized_document_ids=authorized_document_ids,
@@ -1522,6 +1868,8 @@ def _generate_answer_stream_direct(
                     chat_history,
                     llm_provider=llm_provider,
                     prior_sources=_prior_sources_from_history(chat_history),
+                    user_id=user_id,
+                    session_id=session_id,
                 )
                 yield f"data: {json.dumps({'type': 'sources', 'data': result.get('sources') or []})}\n\n"
                 yield f"data: {json.dumps({'type': 'token', 'data': result.get('answer') or ''})}\n\n"
@@ -1585,8 +1933,12 @@ def _generate_answer_stream_direct(
         history = _history_for_rag_prompt(
             question, chat_history, has_attach=has_attach
         )
-        if history:
-            user_prompt = f"{history}\n\n{user_prompt}"
+        conclusion_block = _conclusion_priority_block(
+            question, chat_history, user_id=user_id, session_id=session_id
+        )
+        prefix_parts = [p for p in (conclusion_block, history) if p]
+        if prefix_parts:
+            user_prompt = "\n\n".join(prefix_parts) + f"\n\n{user_prompt}"
         try:
             from app.services.ai_tracing import record_prompt_assembly
 
@@ -1808,6 +2160,8 @@ def generate_answer(
         chat_history,
         has_attach=has_attach,
         llm_provider=provider,
+        user_id=user_id,
+        session_id=session_id,
     )
     if special is not None:
         try:
@@ -1978,6 +2332,8 @@ def generate_answer_stream(
         chat_history,
         has_attach=has_attach,
         llm_provider=provider,
+        user_id=user_id,
+        session_id=session_id,
     )
     if special is not None:
         yield f"data: {json.dumps({'type': 'sources', 'data': special.get('sources') or []})}\n\n"

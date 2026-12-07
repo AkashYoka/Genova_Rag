@@ -634,6 +634,7 @@ class ChatMessageResponse(BaseModel):
     llm_provider: Optional[str] = None
     response_time_ms: Optional[int] = None
     quiz: Optional[QuizPayload] = None
+    answer_metrics: Optional[dict] = None
 
     class Config:
         from_attributes = True
@@ -1294,6 +1295,20 @@ class AITraceDetailResponse(BaseModel):
     llm_calls: List[AITraceLLMCallOut] = []
     feedback: List[AITraceFeedbackLink] = []
     duration_breakdown: List[Dict[str, Any]] = []
+    stage_timeline: List[Dict[str, Any]] = []
+
+
+class AIMonitoringResponse(BaseModel):
+    """Admin AI performance overview aggregated from traces + usage ledger."""
+
+    filters: Dict[str, Any] = {}
+    usage: Dict[str, Any] = {}
+    performance: Dict[str, Any] = {}
+    cost: Dict[str, Any] = {}
+    retrieval_quality: Dict[str, Any] = {}
+    conversation_memory: Dict[str, Any] = {}
+    reliability: Dict[str, Any] = {}
+    charts: Dict[str, Any] = {}
 
 
 SectionTreeNode.model_rebuild()

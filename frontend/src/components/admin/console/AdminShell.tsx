@@ -97,8 +97,8 @@ export const ADMIN_SECTIONS: AdminSection[] = [
     icon: <Route />,
     title: "Answer traces",
     description:
-      "A step-by-step record of how each answer was produced — which document passages were used and which model replied.",
-    keywords: "traces debug retrieval pipeline latency errors question",
+      "A step-by-step record of how each answer was produced, plus pipeline latency, cost, and compaction monitoring.",
+    keywords: "traces debug retrieval pipeline latency errors question monitoring compaction cost p95",
   },
   {
     id: "styles",

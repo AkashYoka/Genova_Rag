@@ -353,6 +353,16 @@ class ChatSession(Base):
     user_id = Column(GUID, ForeignKey("users.id"), nullable=False, index=True)
     title = Column(String(255), nullable=False)
     created_at = Column(Timestamp, default=lambda: datetime.now(timezone.utc))
+    # Rolling compacted memory for older turns (original messages stay in chat_messages).
+    context_summary = Column(LongText, nullable=True)
+    context_summary_version = Column(Integer, nullable=False, default=0)
+    context_summary_upto_message_id = Column(GUID, nullable=True)
+    context_summary_message_count = Column(Integer, nullable=True)
+    context_tokens_before = Column(Integer, nullable=True)
+    context_tokens_after = Column(Integer, nullable=True)
+    context_summary_updated_at = Column(
+        Timestamp, nullable=True
+    )
 
     # Relationships
     user = relationship("User", back_populates="chat_sessions")

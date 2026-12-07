@@ -195,6 +195,8 @@ const SECTION_ALIASES: Record<string, AdminSectionId> = {
   feedback: "feedback",
   "ai-traces": "traces",
   traces: "traces",
+  monitoring: "traces",
+  "ai-monitoring": "traces",
   prompts: "styles",
   styles: "styles",
   database: "export",

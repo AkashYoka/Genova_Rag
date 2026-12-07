@@ -546,7 +546,8 @@ export default function MessageBubble({ message }: Props) {
             {(messageTime ||
               message.usage ||
               message.response_time_ms ||
-              message.llm_provider) && (
+              message.llm_provider ||
+              message.answer_metrics) && (
               <div className="gc-msg-meta">
                 {messageTime && (
                   <div title={messageTime.toLocaleString()}>
@@ -555,30 +556,74 @@ export default function MessageBubble({ message }: Props) {
                 )}
                 {(message.usage ||
                   message.response_time_ms ||
-                  message.llm_provider) && (
+                  message.llm_provider ||
+                  message.answer_metrics) && (
                   <details className="group/meta">
                     <summary className="cursor-pointer list-none text-[11px] text-[var(--gd-faint)] marker:content-none hover:text-[var(--gd-muted)] [&::-webkit-details-marker]:hidden">
-                      Details
+                      Answer Details
                     </summary>
-                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[10px] text-[var(--gd-faint)]">
-                      <span>
-                        {message.usage?.model_id ||
-                          (message.llm_provider === "bedrock"
-                            ? "nova-2-lite"
-                            : message.llm_provider === "ollama"
-                              ? "Ollama"
-                              : message.llm_provider || "LLM")}
-                      </span>
+                    <div className="mt-1.5 max-w-[min(100%,22rem)] space-y-1 font-mono text-[10px] text-[var(--gd-faint)]">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <span>
+                          {message.answer_metrics?.model ||
+                            message.usage?.model_id ||
+                            (message.llm_provider === "bedrock"
+                              ? "nova-2-lite"
+                              : message.llm_provider === "ollama"
+                                ? "Ollama"
+                                : message.llm_provider || "LLM")}
+                        </span>
+                        {(message.response_time_ms ||
+                          message.answer_metrics?.total_ms) && (
+                          <span>
+                            {(
+                              (message.response_time_ms ??
+                                message.answer_metrics?.total_ms ??
+                                0) / 1000
+                            ).toFixed(1)}
+                            s total
+                          </span>
+                        )}
+                      </div>
+                      {(message.answer_metrics?.retrieval_ms != null ||
+                        message.answer_metrics?.rerank_ms != null ||
+                        message.answer_metrics?.generation_ms != null) && (
+                        <div className="flex flex-wrap gap-x-2 gap-y-0.5">
+                          {message.answer_metrics.retrieval_ms != null ? (
+                            <span>
+                              retrieval{" "}
+                              {(message.answer_metrics.retrieval_ms / 1000).toFixed(2)}s
+                            </span>
+                          ) : null}
+                          {message.answer_metrics.rerank_ms != null ? (
+                            <span>
+                              rerank{" "}
+                              {(message.answer_metrics.rerank_ms / 1000).toFixed(2)}s
+                            </span>
+                          ) : null}
+                          {message.answer_metrics.generation_ms != null ? (
+                            <span>
+                              generation{" "}
+                              {(message.answer_metrics.generation_ms / 1000).toFixed(2)}s
+                            </span>
+                          ) : null}
+                        </div>
+                      )}
                       {message.usage && (
-                        <span
+                        <div
                           title={
                             message.usage.pricing_note ||
                             "Estimated cost from provider usage metadata — not an AWS bill."
                           }
                         >
-                          in {message.usage.input_tokens ?? "—"} · out{" "}
-                          {message.usage.output_tokens ?? "—"} · tot{" "}
-                          {message.usage.total_tokens ?? "—"}
+                          in{" "}
+                          {message.answer_metrics?.input_tokens ??
+                            message.usage.input_tokens ??
+                            "—"}{" "}
+                          · out{" "}
+                          {message.answer_metrics?.output_tokens ??
+                            message.usage.output_tokens ??
+                            "—"}
                           {typeof message.usage.estimated_cost_usd === "number"
                             ? ` · est $${
                                 message.usage.estimated_cost_usd < 0.0001
@@ -588,13 +633,30 @@ export default function MessageBubble({ message }: Props) {
                                     : message.usage.estimated_cost_usd.toFixed(3)
                               }`
                             : ""}
-                        </span>
+                        </div>
                       )}
-                      {message.response_time_ms && (
-                        <span>
-                          {(message.response_time_ms / 1000).toFixed(1)}s
-                        </span>
+                      {(message.answer_metrics?.sources_used != null ||
+                        (message.sources && message.sources.length > 0)) && (
+                        <div>
+                          sources{" "}
+                          {message.answer_metrics?.sources_used ??
+                            message.sources.length}
+                          {message.answer_metrics?.documents_referenced?.length
+                            ? ` · ${message.answer_metrics.documents_referenced
+                                .slice(0, 3)
+                                .join(", ")}`
+                            : ""}
+                        </div>
                       )}
+                      {message.answer_metrics?.compaction_triggered ? (
+                        <div>
+                          context compacted
+                          {message.answer_metrics.compaction_tokens_before != null &&
+                          message.answer_metrics.compaction_tokens_after != null
+                            ? ` · ${message.answer_metrics.compaction_tokens_before}→${message.answer_metrics.compaction_tokens_after} tokens`
+                            : ""}
+                        </div>
+                      ) : null}
                     </div>
                   </details>
                 )}

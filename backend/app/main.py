@@ -84,6 +84,62 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"Failed to pre-load embedding model: {e}")
 
+    # Warm cold-path ask latency (Chroma open, first embed round-trip, Bedrock
+    # rerank client). Without this, the first whole-corpus ask can spend
+    # 60s+ on PersistentClient + 10s+ embeds + 15s+ rerank init.
+    # Import numpy on the main thread first — hybrid retrieve runs Chroma in a
+    # worker thread, and concurrent first-time numpy imports race into
+    # `numpy._typing` circular-import failures (vector path then returns []).
+    try:
+        import numpy  # noqa: F401
+        from numpy.typing import NDArray  # noqa: F401
+
+        logger.info("NumPy pre-imported for threaded retrieval")
+    except Exception as e:
+        logger.warning("NumPy warm-up failed: %s", e)
+
+    try:
+        from app.rag.vectordb.vectorstore import get_chroma_client
+
+        get_chroma_client()
+        logger.info("Chroma PersistentClient warmed")
+    except Exception as e:
+        logger.warning("Chroma warm-up failed: %s", e)
+
+    try:
+        from app.rag.embeddings.embeddings import embed_query
+
+        embed_query("warmup")
+        logger.info("Embedding query path warmed")
+    except Exception as e:
+        logger.warning("Embedding warm-up failed: %s", e)
+
+    if getattr(settings, "RERANKER_ENABLED", False):
+        try:
+            from app.rag.retrieval.reranker import get_reranker
+
+            reranker = get_reranker()
+            if reranker is not None:
+                reranker._get_client()
+                logger.info("Bedrock reranker client warmed")
+        except Exception as e:
+            logger.warning("Reranker warm-up failed: %s", e)
+
+    # Prime SQLAlchemy/SQLite so first soft-delete / hydrate query is not cold.
+    try:
+        from sqlalchemy import text
+
+        from app.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+        finally:
+            db.close()
+        logger.info("Database connection warmed")
+    except Exception as e:
+        logger.warning("Database warm-up failed: %s", e)
+
     yield
 
     # ── Graceful Shutdown ────────────────────────────

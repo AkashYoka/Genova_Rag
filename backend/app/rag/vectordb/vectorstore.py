@@ -69,7 +69,10 @@ _CHROMA_STALE_HANDLE_MARKERS = (
 _CHROMA_MAX_ATTEMPTS = 5
 _CHROMA_RETRY_BASE_SEC = 0.05
 _CHROMA_FINDING_ID_RETRY_BASE_SEC = 0.2
-_CHROMA_LOCK_WAIT_SEC = 120.0
+# Cap wait when another process holds the Windows msvcrt lock. Ask-time hybrid
+# retrieve already falls back to BM25-only if Chroma raises; a 120s hang made
+# cold whole-corpus asks look like multi-minute freezes (see Xolair dual-trace).
+_CHROMA_LOCK_WAIT_SEC = 15.0
 
 # ILLUSTRATIVE ids used only in comments (from a prior UI test session shape;
 # not read from the DB by this documentation).
@@ -189,7 +192,10 @@ def _acquire_cross_process_lock(lock_file) -> str:
                 return "msvcrt"
             except OSError:
                 if time.time() >= deadline:
-                    raise
+                    raise TimeoutError(
+                        f"Chroma cross-process lock not acquired within "
+                        f"{_CHROMA_LOCK_WAIT_SEC:.0f}s"
+                    )
                 time.sleep(0.1)
     except Exception as exc:
         logger.warning(

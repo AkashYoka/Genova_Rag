@@ -439,6 +439,24 @@ class Settings(BaseSettings):
     # Auth: AWS_BEARER_TOKEN_BEDROCK when set, else IAM / default AWS credentials.
     BEDROCK_MODEL_ID: str = "us.amazon.nova-2-lite-v1:0"
     BEDROCK_REGION: str = "us-east-1"
+    # Model context windows (tokens). Override per env — never hardcode only one size.
+    BEDROCK_CONTEXT_WINDOW_TOKENS: int = 128000
+    OLLAMA_CONTEXT_WINDOW_TOKENS: int = 8192
+
+    # ── Conversation context compaction ───────────────────
+    # When prompt history approaches this fraction of the usable input budget,
+    # older turns are summarized into ChatSession.context_summary.
+    CONTEXT_COMPACTION_ENABLED: bool = True
+    CONTEXT_COMPACTION_THRESHOLD: float = 0.80
+    CONTEXT_RECENT_MESSAGES: int = 12
+    # Structured JSON memory needs more headroom than free-text digests.
+    CONTEXT_SUMMARY_MAX_TOKENS: int = 1024
+    CONTEXT_RESERVED_OUTPUT_TOKENS: int = 1024
+    # Reserves for system/runtime prompts and RAG document context in the same call.
+    CONTEXT_SYSTEM_PROMPT_RESERVE_TOKENS: int = 2000
+    CONTEXT_RAG_RESERVE_TOKENS: int = 8000
+    # Optional cheaper model for compaction only (blank → same as answer model).
+    CONTEXT_COMPACTION_MODEL_ID: str = ""
 
     # ── Field-level Encryption ────────────────────────
     # Dedicated key for encrypting sensitive user fields (tokens, secrets).

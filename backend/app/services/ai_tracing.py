@@ -516,6 +516,28 @@ def record_retrieval(
             ctx.metadata["ndcg_at_10_note"] = meta.get("ndcg_at_10_note")
     if "rerank_enabled" in meta:
         ctx.metadata["rerank_enabled"] = bool(meta.get("rerank_enabled"))
+    if isinstance(meta.get("stages_ms"), dict):
+        ctx.metadata["retrieval_stages_ms"] = meta["stages_ms"]
+        # Promote common stage keys for dashboards / answer details.
+        for key in (
+            "embed_ms",
+            "chroma_ms",
+            "bm25_ms",
+            "chroma_bm25_parallel_ms",
+            "rerank_ms",
+            "diversify_ms",
+            "table_hydrate_ms",
+            "total_ms",
+        ):
+            if key in meta["stages_ms"]:
+                ctx.metadata[key] = meta["stages_ms"].get(key)
+    for cache_key in ("bm25_cache", "rerank_cache", "table_sql_cache"):
+        if meta.get(cache_key) is not None:
+            ctx.metadata[cache_key] = meta.get(cache_key)
+    if meta.get("candidates_before_rerank") is not None:
+        ctx.metadata["candidates_before_rerank"] = meta.get("candidates_before_rerank")
+    if meta.get("results_after_rerank") is not None:
+        ctx.metadata["results_after_rerank"] = meta.get("results_after_rerank")
     if isinstance(meta.get("reranker"), dict):
         ctx.metadata["reranker"] = meta["reranker"]
         # Flatten a few high-signal fields for list/summary consumers.
@@ -530,6 +552,111 @@ def record_retrieval(
             ctx.metadata["rerank_results_out"] = rr.get("results_out")
         if "ndcg_at_10" in rr and "ndcg_at_10" not in ctx.metadata:
             ctx.metadata["ndcg_at_10"] = rr.get("ndcg_at_10")
+
+
+def record_compaction(stats: Optional[Dict[str, Any]] = None) -> None:
+    """Attach conversation-compaction telemetry to the active AI trace."""
+    ctx = ai_trace_var.get()
+    if ctx is None or not _enabled():
+        return
+    payload = dict(stats or {})
+    if not payload:
+        try:
+            from app.services.context_compaction import get_last_compaction_stats
+
+            payload = get_last_compaction_stats() or {}
+        except Exception:
+            payload = {}
+    if not payload:
+        return
+    # Never store full conversation text — only telemetry counters.
+    safe = {
+        k: payload.get(k)
+        for k in (
+            "enabled",
+            "triggered",
+            "tokens_before",
+            "tokens_after",
+            "usable_budget_tokens",
+            "utilization",
+            "threshold",
+            "compression_ratio",
+            "incremental",
+            "reused_summary",
+            "error",
+        )
+        if k in payload
+    }
+    summarizer = payload.get("summarizer")
+    if isinstance(summarizer, dict):
+        safe["summarizer"] = {
+            k: summarizer.get(k)
+            for k in (
+                "api_calls",
+                "latency_ms",
+                "estimated_cost_usd",
+                "model",
+                "fallback_digest",
+                "error",
+            )
+            if k in summarizer
+        }
+    ctx.metadata["compaction"] = safe
+
+
+def public_answer_metrics(
+    ctx: Optional[AITraceContext] = None,
+) -> Dict[str, Any]:
+    """User-safe Answer Details subset (no scores, prompts, or chunk text)."""
+    if ctx is None:
+        ctx = ai_trace_var.get()
+    if ctx is None:
+        return {}
+    meta = ctx.metadata or {}
+    stages = meta.get("retrieval_stages_ms") or {}
+    compaction = meta.get("compaction") or {}
+    doc_names: List[str] = []
+    for ret in ctx.retrievals:
+        for name in ret.document_names or []:
+            if name and name not in doc_names:
+                doc_names.append(str(name))
+    return {
+        "total_ms": ctx.duration_ms,
+        "retrieval_ms": stages.get("total_ms") or meta.get("total_ms"),
+        "embed_ms": stages.get("embed_ms") or meta.get("embed_ms"),
+        "rerank_ms": stages.get("rerank_ms")
+        or meta.get("rerank_ms")
+        or meta.get("rerank_latency_ms"),
+        "hydrate_ms": stages.get("table_hydrate_ms") or meta.get("table_hydrate_ms"),
+        "generation_ms": next(
+            (
+                c.latency_ms
+                for c in reversed(ctx.llm_calls)
+                if c.latency_ms is not None
+            ),
+            None,
+        ),
+        "documents_referenced": doc_names[:12],
+        "sources_used": ctx.retrieved_chunk_count,
+        "model": ctx.model_name,
+        "provider": ctx.provider,
+        "input_tokens": ctx.input_tokens,
+        "output_tokens": ctx.output_tokens,
+        "compaction_triggered": bool(compaction.get("triggered"))
+        if compaction
+        else None,
+        "compaction_tokens_before": compaction.get("tokens_before"),
+        "compaction_tokens_after": compaction.get("tokens_after"),
+        "compaction_ratio": compaction.get("compression_ratio"),
+        "cache": {
+            "bm25": (meta.get("bm25_cache") or {}).get("hit")
+            if isinstance(meta.get("bm25_cache"), dict)
+            else None,
+            "rerank": (meta.get("rerank_cache") or {}).get("hit")
+            if isinstance(meta.get("rerank_cache"), dict)
+            else None,
+        },
+    }
 
 
 def record_llm_call(
@@ -858,6 +985,35 @@ def finish_ai_trace(
             dbg = current_rag_debug()
             if dbg is not None:
                 ctx.metadata["rag_debug"] = dbg.to_dict(redact=True)
+        except Exception:
+            pass
+
+        # Attach latest retrieval stage timings when not already recorded.
+        if "retrieval_stages_ms" not in ctx.metadata:
+            try:
+                from app.rag.retrieval.retriever import get_last_retrieve_timings
+
+                last = get_last_retrieve_timings() or {}
+                stages = last.get("stages_ms")
+                if isinstance(stages, dict) and stages:
+                    ctx.metadata["retrieval_stages_ms"] = stages
+                    for key, value in stages.items():
+                        ctx.metadata.setdefault(key, value)
+                for cache_key in ("bm25_cache", "rerank_cache", "table_sql_cache"):
+                    if last.get(cache_key) is not None:
+                        ctx.metadata.setdefault(cache_key, last.get(cache_key))
+            except Exception:
+                pass
+
+        if "compaction" not in ctx.metadata:
+            try:
+                record_compaction()
+            except Exception:
+                pass
+
+        # User-safe Answer Details snapshot for chat persistence.
+        try:
+            ctx.metadata["answer_metrics"] = public_answer_metrics(ctx)
         except Exception:
             pass
 

@@ -5,6 +5,7 @@ import { AlertTriangle, RefreshCw, Route, Search, Timer } from "lucide-react";
 import { useRouter, useSearchParams } from "next/navigation";
 
 import { api } from "@/lib/api";
+import { formatWhen } from "@/lib/admin";
 import {
   AdminButton,
   Badge,
@@ -28,6 +29,7 @@ import {
   AiTraceDetail,
   type AITraceDetail as AITraceDetailType,
 } from "@/components/admin/AiTraceDetail";
+import { TraceMonitoringOverview } from "@/components/admin/TraceMonitoringOverview";
 
 interface AITraceListItem {
   trace_id: string;
@@ -63,19 +65,6 @@ interface AITraceListResponse {
 }
 
 const PAGE_SIZE = 20;
-
-function formatWhen(iso?: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-}
 
 function formatMs(ms?: number | null): string {
   if (ms == null || Number.isNaN(ms)) return "—";
@@ -139,6 +128,7 @@ function AiTracesPanelInner({
   const [start, setStart] = useState("");
   const [end, setEnd] = useState("");
   const [page, setPage] = useState(1);
+  const [view, setView] = useState<"traces" | "overview">("traces");
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -324,15 +314,33 @@ function AiTracesPanelInner({
     <>
       <PageHeader
         title="Answer traces"
-        description="A step-by-step record of how each answer was produced — which document passages were used and which model replied."
+        description="Inspect individual answer pipelines, or open Overview for latency, cost, compaction, and reliability aggregates."
         actions={
-          <AdminButton variant="secondary" onClick={() => void load()} disabled={loading}>
-            <RefreshCw className={loading ? "animate-spin" : undefined} /> Refresh
-          </AdminButton>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <AdminButton
+              variant={view === "traces" ? "primary" : "secondary"}
+              onClick={() => setView("traces")}
+            >
+              Traces
+            </AdminButton>
+            <AdminButton
+              variant={view === "overview" ? "primary" : "secondary"}
+              onClick={() => setView("overview")}
+            >
+              Overview
+            </AdminButton>
+            {view === "traces" ? (
+              <AdminButton variant="secondary" onClick={() => void load()} disabled={loading}>
+                <RefreshCw className={loading ? "animate-spin" : undefined} /> Refresh
+              </AdminButton>
+            ) : null}
+          </div>
         }
       />
 
-      {error ? (
+      {view === "overview" ? <TraceMonitoringOverview /> : null}
+
+      {view === "traces" && error ? (
         <div style={{ marginBottom: 16 }}>
           <Callout tone="danger" icon={<AlertTriangle />}>
             <strong>Answer traces could not be loaded.</strong> {error}
@@ -340,6 +348,8 @@ function AiTracesPanelInner({
         </div>
       ) : null}
 
+      {view === "traces" ? (
+      <>
       <StatGrid>
         <Stat
           label="Traces"
@@ -627,6 +637,8 @@ function AiTracesPanelInner({
           />
         )}
       </Drawer>
+      </>
+      ) : null}
     </>
   );
 }

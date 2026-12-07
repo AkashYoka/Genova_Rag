@@ -17,6 +17,7 @@ import {
   useChatStore,
   type AttachedDocument,
   type ChatMsg,
+  type AnswerMetrics,
   type LlmUsage,
   type SourceBoundingBox,
   type SourceChunk,
@@ -221,6 +222,8 @@ export default function ChatPanel({
   const containerRef = useRef<HTMLDivElement>(null);
   const prevDocId = useRef<string | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  /** Prevents duplicate asks (Ctrl+Enter + Enter, double-click, WS+SSE races). */
+  const sendInFlightRef = useRef(false);
   const showEmptyState = messages.length === 0 && !isTyping && !historyLoading;
 
   useEffect(() => {
@@ -448,7 +451,7 @@ export default function ChatPanel({
   };
 
   const handleSend = async () => {
-    if (!input.trim() || streaming) return;
+    if (!input.trim() || streaming || sendInFlightRef.current) return;
 
     const question = input.trim();
     // /attach is a composer command, not a chat question
@@ -458,6 +461,8 @@ export default function ChatPanel({
       setInput("");
       return;
     }
+
+    sendInFlightRef.current = true;
 
     // Always read the live store value at send-time so a just-switched
     // session is never overwritten by a stale React closure.
@@ -532,269 +537,118 @@ export default function ChatPanel({
     };
 
     try {
-      // Try WebSocket first for real-time agentic thought streaming.
-      // Send JWT in the first message (not the URL) to avoid leaking tokens in logs/Referer.
-      const token = api.getAccessToken();
-      const base = API_BASE || window.location.origin;
-      const wsScheme = base.startsWith("https")
-        ? "wss"
-        : base.startsWith("http")
-          ? "ws"
-          : "wss";
-      const host = base.replace(/^https?:/, "");
-      const wsUrl = `${wsScheme}:${host}/api/v1/chat/ws`;
+      // SSE only — one HTTP ask ⇒ one AI trace. The previous WS-first path
+      // could drop mid-generate and then open /ask/stream for the same question
+      // (duplicate traces + multi-minute waits on cold retrieve).
+      const stream = api.streamPost(
+        "/api/v1/chat/ask/stream",
+        {
+          question,
+          document_id: null,
+          document_ids: documentIds,
+          session_id: sessionIdForRequest,
+          llm_provider: llmProvider,
+        },
+        abortController.signal,
+      );
 
-      const ws = new WebSocket(wsUrl);
-
-      let onAbort: (() => void) | null = null;
-
-      const wsDone = new Promise<void>((resolve, reject) => {
-        onAbort = () => {
-          try {
-            ws.close();
-          } catch {
-            // ignore
+      for await (const event of stream) {
+        if (event.type === "token") {
+          appendToken(event.data as string);
+        } else if (event.type === "status" || event.type === "meta") {
+          setIsTyping(false);
+        } else if (event.type === "sources") {
+          if (!assistantCreated) {
+            assistantCreated = ensureAssistantPlaceholder(
+              assistantId,
+              assistantCreated,
+            );
           }
-          reject(new DOMException("The user aborted a request.", "AbortError"));
-        };
-        abortController.signal.addEventListener("abort", onAbort);
-
-        ws.onopen = () => {
-          // No attachments → search all indexed docs (omit document_id).
-          // Attachments → restrict retrieval to those document_ids only.
-          // Cookie sessions omit token — server reads HttpOnly access_token.
-          ws.send(
-            JSON.stringify({
-              ...(token ? { token } : {}),
-              question,
-              document_id: null,
-              document_ids: documentIds,
-              attachments: attachmentsSnapshot,
-              session_id: sessionIdForRequest,
-              llm_provider: llmProvider,
-            }),
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? { ...m, sources: event.data as SourceChunk[] }
+                : m,
+            ),
           );
-        };
-
-        // If WS doesn't open within 800ms, treat as failure and fallback
-        const connectTimeout = setTimeout(() => {
-          try {
-            ws.close();
-          } catch {
-            // ignore
+        } else if (event.type === "quiz") {
+          flushTokensNow();
+          if (!assistantCreated) {
+            assistantCreated = ensureAssistantPlaceholder(
+              assistantId,
+              assistantCreated,
+            );
           }
-          reject(new Error("WebSocket connection timeout"));
-        }, 800);
-
-        ws.onmessage = (ev) => {
-          clearTimeout(connectTimeout);
-          try {
-            const event = JSON.parse(ev.data);
-            if (event.type === "token") {
-              appendToken(event.data as string);
-            } else if (event.type === "status") {
-              // Retrieving / generating — keep the streaming bubble visible.
-              setIsTyping(false);
-            } else if (event.type === "sources") {
-              if (!assistantCreated) {
-                assistantCreated = ensureAssistantPlaceholder(
-                  assistantId,
-                  assistantCreated,
-                );
-              }
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId
-                    ? { ...m, sources: event.data as SourceChunk[] }
-                    : m,
-                ),
-              );
-            } else if (event.type === "quiz") {
-              flushTokensNow();
-              if (!assistantCreated) {
-                assistantCreated = ensureAssistantPlaceholder(
-                  assistantId,
-                  assistantCreated,
-                );
-              }
-              applyQuizToMessage(assistantId, event.data as QuizPayload);
-            } else if (event.type === "thought") {
-              appendToken(`\n[thought] ${event.data}`);
-            } else if (event.type === "usage") {
-              applyUsageToMessage(assistantId, event.data as LlmUsage);
-            } else if (event.type === "error") {
-              flushTokensNow();
-              setIsTyping(false);
-              setMessages((prev) =>
-                prev.map((m) =>
-                  m.id === assistantId
-                    ? {
-                      ...m,
-                      content: `Error: ${event.data}`,
-                      isStreaming: false,
-                    }
-                    : m,
-                ),
-              );
-              ws.close();
-              reject(new Error(String(event.data)));
-            } else if (event.type === "done") {
-              flushTokensNow();
-              const persistedId =
-                typeof (event as { message_id?: string }).message_id === "string"
-                  ? (event as { message_id: string }).message_id
-                  : undefined;
-              applyUsageToMessage(
-                assistantId,
-                (event as { usage?: LlmUsage }).usage,
-                {
-                  isStreaming: false,
-                  response_time_ms: event.response_time_ms,
-                  ...(persistedId ? { id: persistedId } : {}),
-                },
-              );
-              ws.close();
-              resolve();
-            }
-          } catch {
-            // ignore malformed messages
-          }
-        };
-
-        ws.onerror = () => {
-          clearTimeout(connectTimeout);
-          reject(new Error("WebSocket error"));
-        };
-
-        ws.onclose = () => {
-          resolve();
-        };
-      });
-
-      try {
-        await wsDone;
-      } finally {
-        if (onAbort) {
-          abortController.signal.removeEventListener("abort", onAbort);
+          applyQuizToMessage(assistantId, event.data as QuizPayload);
+        } else if (event.type === "usage") {
+          applyUsageToMessage(assistantId, event.data as LlmUsage);
+        } else if (event.type === "error") {
+          flushTokensNow();
+          setIsTyping(false);
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === assistantId
+                ? {
+                    ...m,
+                    content: `Error: ${event.data}`,
+                    isStreaming: false,
+                  }
+                : m,
+            ),
+          );
+        } else if (event.type === "done") {
+          flushTokensNow();
+          const doneEvent = event as unknown as {
+            usage?: LlmUsage;
+            response_time_ms?: number;
+            message_id?: string;
+            answer_metrics?: AnswerMetrics;
+          };
+          const persistedId =
+            typeof doneEvent.message_id === "string"
+              ? doneEvent.message_id
+              : undefined;
+          applyUsageToMessage(assistantId, doneEvent.usage, {
+            isStreaming: false,
+            response_time_ms: doneEvent.response_time_ms,
+            answer_metrics: doneEvent.answer_metrics,
+            ...(persistedId ? { id: persistedId } : {}),
+          });
         }
       }
     } catch (err) {
+      setIsTyping(false);
       if (
         err instanceof Error &&
         (err.name === "AbortError" ||
           err.message === "The user aborted a request.")
       ) {
-        return;
-      }
-      // Fallback to existing SSE stream if WebSocket fails
-      try {
-        const stream = api.streamPost(
-          "/api/v1/chat/ask/stream",
-          {
-            question,
-            document_id: null,
-            document_ids: documentIds,
-            session_id: sessionIdForRequest,
-            llm_provider: llmProvider,
-          },
-          abortController.signal,
-        );
-
-        for await (const event of stream) {
-          if (event.type === "token") {
-            appendToken(event.data as string);
-          } else if (event.type === "status") {
-            setIsTyping(false);
-          } else if (event.type === "sources") {
-            if (!assistantCreated) {
-              assistantCreated = ensureAssistantPlaceholder(
-                assistantId,
-                assistantCreated,
-              );
-            }
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? { ...m, sources: event.data as SourceChunk[] }
-                  : m,
-              ),
-            );
-          } else if (event.type === "quiz") {
-            flushTokensNow();
-            if (!assistantCreated) {
-              assistantCreated = ensureAssistantPlaceholder(
-                assistantId,
-                assistantCreated,
-              );
-            }
-            applyQuizToMessage(assistantId, event.data as QuizPayload);
-          } else if (event.type === "usage") {
-            applyUsageToMessage(assistantId, event.data as LlmUsage);
-          } else if (event.type === "error") {
-            flushTokensNow();
-            setIsTyping(false);
-            setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId
-                  ? {
-                    ...m,
-                    content: `Error: ${event.data}`,
-                    isStreaming: false,
-                  }
-                  : m,
-              ),
-            );
-          } else if (event.type === "done") {
-            flushTokensNow();
-            const doneEvent = event as unknown as {
-              usage?: LlmUsage;
-              response_time_ms?: number;
-              message_id?: string;
-            };
-            const persistedId =
-              typeof doneEvent.message_id === "string"
-                ? doneEvent.message_id
-                : undefined;
-            applyUsageToMessage(assistantId, doneEvent.usage, {
-              isStreaming: false,
-              response_time_ms: doneEvent.response_time_ms,
-              ...(persistedId ? { id: persistedId } : {}),
-            });
-          }
-        }
-      } catch (err2) {
-        setIsTyping(false);
-        if (
-          err2 instanceof Error &&
-          (err2.name === "AbortError" ||
-            err2.message === "The user aborted a request.")
-        ) {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.id === assistantId ? { ...m, isStreaming: false } : m,
-            ),
-          );
-          return;
-        }
         setMessages((prev) =>
           prev.map((m) =>
-            m.id === assistantId
-              ? {
+            m.id === assistantId ? { ...m, isStreaming: false } : m,
+          ),
+        );
+        return;
+      }
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === assistantId
+            ? {
                 ...m,
                 content: t("chat.fallbackError", {
                   message:
-                    err2 instanceof Error ? err2.message : "Unknown error",
+                    err instanceof Error ? err.message : "Unknown error",
                 }),
                 isStreaming: false,
               }
-              : m,
-          ),
-        );
-      }
+            : m,
+        ),
+      );
     } finally {
       flushTokensNow();
       setStreaming(false);
       setIsTyping(false);
+      sendInFlightRef.current = false;
     }
   };
 
@@ -988,7 +842,8 @@ export default function ChatPanel({
       if (isAttachCommand) setInput("");
       return;
     }
-    if (e.key === "Enter" && !e.shiftKey) {
+    // Ctrl/Cmd+Enter is handled by the global shortcut — don't double-send.
+    if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
       handleSend();
     }

@@ -63,8 +63,9 @@ HISTORY_WITH_INVOICE = [
         ("What is my project name?", True, QueryIntent.CHAT_MEMORY),
         ("What was my first question in this conversation?", False, QueryIntent.CHAT_MEMORY),
         ("Summarize everything we discussed so far.", False, QueryIntent.CHAT_MEMORY),
-        ("What is the IGST amount on that invoice?", True, QueryIntent.DOCUMENT),
-        ("What does the uploaded document say about taxable value?", True, QueryIntent.DOCUMENT),
+        # HYBRID is acceptable here: both HYBRID and DOCUMENT retrieve.
+        ("What is the IGST amount on that invoice?", True, QueryIntent.HYBRID),
+        ("What does the uploaded document say about taxable value?", True, QueryIntent.HYBRID),
         ("My project is named PersistenceTest.", False, QueryIntent.CHAT_MEMORY),
         ("My project is named PersistenceTest.", True, QueryIntent.CHAT_MEMORY),
     ],
@@ -74,6 +75,37 @@ def test_classify_query_intent_cases(question, has_attach, expected):
         question, HISTORY_WITH_PROJECT + HISTORY_WITH_INVOICE, has_attach=has_attach
     )
     assert intent is expected
+
+
+def test_post_compaction_evidence_followups_do_not_skip_rag():
+    """QA failure: whole-corpus follow-ups were classified CHAT_MEMORY and skipped retrieve."""
+    hist = [
+        {
+            "role": "assistant",
+            "content": (
+                "[Conversation memory]\nDocuments discussed: rozlytrek_prescribing.pdf, "
+                "lucentis_prescribing.pdf"
+            ),
+            "_compacted_memory": True,
+        },
+        {
+            "role": "user",
+            "content": "Compare rozlytrek and lucentis indications and dosages.",
+        },
+        {
+            "role": "assistant",
+            "content": "Rozlytrek adult dose 600 mg daily; Lucentis is ophthalmic.",
+        },
+    ]
+    for q in (
+        "What did we conclude about the first document?",
+        "Compare the two documents we discussed earlier.",
+        "What was the dosage mentioned previously?",
+        "What evidence supported our previous conclusion?",
+        "Can you retrieve evidence again for the first topic we discussed?",
+    ):
+        intent = classify_query_intent(q, hist, has_attach=False)
+        assert intent in {QueryIntent.HYBRID, QueryIntent.DOCUMENT}, (q, intent)
 
 
 def test_history_likely_answers_project_name():
@@ -89,6 +121,48 @@ def test_history_likely_answers_project_name():
     )
     assert first is not None
     assert "PersistenceTest" in first
+
+
+def test_whole_corpus_self_contained_dosing_not_chat_memory():
+    """Chat 11 regression: unscoped grounded dose ask must still retrieve.
+
+    Prior Xolair turns share tokens (asthma/IgE/dose) so history_likely_answers
+    is True, but the new case has its own IgE + weight and must not skip RAG.
+    """
+    hist = [
+        {
+            "role": "user",
+            "content": (
+                "A 10-year-old child with asthma weighs 25 kg. "
+                "What is the recommended dosage and is a loading dose required?"
+            ),
+        },
+        {"role": "assistant", "content": "75 mg every 4 weeks."},
+        {
+            "role": "user",
+            "content": (
+                "A 35-year-old patient with allergic asthma, body weight 78 kg "
+                "and pretreatment IgE 350 IU/mL was intentionally prescribed "
+                "Xolair 150 mg every 4 weeks."
+            ),
+        },
+        {"role": "assistant", "content": "Off-label; label is 300 mg every 2 weeks."},
+    ]
+    q = (
+        "For an asthma patient aged 12 years or older, pretreatment IgE is "
+        "250 IU/mL and body weight is 55 kg. What XOLAIR dose and frequency "
+        "does the label recommend?"
+    )
+    assert history_likely_answers(q, hist) is True
+    # Must retrieve (DOCUMENT or HYBRID) — never CHAT_MEMORY.
+    assert classify_query_intent(q, hist, has_attach=False) in {
+        QueryIntent.DOCUMENT,
+        QueryIntent.HYBRID,
+    }
+    assert classify_query_intent(q, hist, has_attach=True) in {
+        QueryIntent.DOCUMENT,
+        QueryIntent.HYBRID,
+    }
 
 
 # ── Integration: ask path uses memory without calling retrieve ────────────────

@@ -247,22 +247,32 @@ def _record_assistant_usage(
 
 def _parse_message_sources_json(
     raw: Optional[str],
-) -> tuple[list, Optional[dict], Optional[str], Optional[int], Optional[dict], list]:
+) -> tuple[
+    list,
+    Optional[dict],
+    Optional[str],
+    Optional[int],
+    Optional[dict],
+    list,
+    Optional[dict],
+]:
     """Parse sources_json supporting legacy list and enriched object payloads.
 
-    Returns (sources, usage, llm_provider, response_time_ms, quiz, attachments).
+    Returns (sources, usage, llm_provider, response_time_ms, quiz, attachments,
+    answer_metrics).
     """
     if not raw:
-        return [], None, None, None, None, []
+        return [], None, None, None, None, [], None
     try:
         parsed = json.loads(raw)
     except Exception:
-        return [], None, None, None, None, []
+        return [], None, None, None, None, [], None
 
     usage = None
     llm_provider = None
     response_time_ms = None
     quiz = None
+    answer_metrics = None
     attachments: list = []
     chunks = parsed
 
@@ -272,6 +282,8 @@ def _parse_message_sources_json(
         llm_provider = parsed.get("llm_provider")
         response_time_ms = parsed.get("response_time_ms")
         quiz = parsed.get("quiz") if isinstance(parsed.get("quiz"), dict) else None
+        if isinstance(parsed.get("answer_metrics"), dict):
+            answer_metrics = parsed.get("answer_metrics")
         if usage and isinstance(usage, dict) and not llm_provider:
             llm_provider = usage.get("provider")
         raw_attachments = parsed.get("attachments")
@@ -293,7 +305,7 @@ def _parse_message_sources_json(
                 sources.append(SourceChunk(**item))
             except Exception:
                 continue
-    return sources, usage, llm_provider, response_time_ms, quiz, attachments
+    return sources, usage, llm_provider, response_time_ms, quiz, attachments, answer_metrics
 
 
 def _coerce_quiz_payload(quiz: Optional[dict]) -> Optional[QuizPayload]:
@@ -308,9 +320,15 @@ def _coerce_quiz_payload(quiz: Optional[dict]) -> Optional[QuizPayload]:
 def _message_response_from_row(msg: ChatMessage) -> ChatMessageResponse:
     from app.schemas import AttachedDocument
 
-    sources, usage, llm_provider, response_time_ms, quiz, attachments = (
-        _parse_message_sources_json(msg.sources_json)
-    )
+    (
+        sources,
+        usage,
+        llm_provider,
+        response_time_ms,
+        quiz,
+        attachments,
+        answer_metrics,
+    ) = _parse_message_sources_json(msg.sources_json)
     return ChatMessageResponse(
         id=str(msg.id),
         role=msg.role,
@@ -323,6 +341,7 @@ def _message_response_from_row(msg: ChatMessage) -> ChatMessageResponse:
         llm_provider=llm_provider,
         response_time_ms=response_time_ms,
         quiz=_coerce_quiz_payload(quiz),
+        answer_metrics=answer_metrics,
     )
 
 
@@ -335,6 +354,7 @@ def _enriched_sources_payload(
     response_time_ms: Optional[int] = None,
     attachments: Optional[list] = None,
     trace_id: Optional[str] = None,
+    answer_metrics: Optional[dict] = None,
 ):
     """Build sources_json value: plain list when no metadata, else enriched dict."""
     if (
@@ -344,6 +364,7 @@ def _enriched_sources_payload(
         and response_time_ms is None
         and not attachments
         and not trace_id
+        and not answer_metrics
     ):
         return sources
     enriched_usage = usage
@@ -356,6 +377,15 @@ def _enriched_sources_payload(
             )
         except Exception:
             enriched_usage = usage
+    # Prefer explicit metrics; otherwise snapshot from the active AI trace.
+    metrics = answer_metrics
+    if metrics is None:
+        try:
+            from app.services.ai_tracing import public_answer_metrics
+
+            metrics = public_answer_metrics() or None
+        except Exception:
+            metrics = None
     payload = {
         "chunks": sources if isinstance(sources, list) else [],
         "usage": enriched_usage,
@@ -378,6 +408,8 @@ def _enriched_sources_payload(
         payload["attachments"] = attachments
     if trace_id:
         payload["trace_id"] = trace_id
+    if metrics:
+        payload["answer_metrics"] = metrics
     return payload
 
 
@@ -490,6 +522,13 @@ async def chat_ws(websocket: WebSocket, token: Optional[str] = Query(None)):
         llm_provider = payload.get("llm_provider")
         attachments_meta = payload.get("attachments") if isinstance(payload.get("attachments"), list) else None
 
+        # Ack immediately so the client knows the ask is live (avoids handshake
+        # timeouts / duplicate SSE fallbacks while history+retrieve warm up).
+        try:
+            await websocket.send_json({"type": "status", "data": "retrieving"})
+        except Exception:
+            logger.debug("WS early status send failed", exc_info=True)
+
         from app.rag.utils.security import validate_user_input, UnsafePromptError
 
         try:
@@ -584,6 +623,7 @@ async def chat_ws(websocket: WebSocket, token: Optional[str] = Query(None)):
                 session_id=str(session_id),
                 document_id=str(document_id) if document_id else None,
                 request_type="rag",
+                metadata={"transport": "ws"},
             )
             trace_id = trace_ctx.trace_id if trace_ctx else None
             if trace_id:
@@ -725,6 +765,14 @@ async def chat_ws(websocket: WebSocket, token: Optional[str] = Query(None)):
                 done_event["message_id"] = str(assistant_message_id)
             if trace_id:
                 done_event["trace_id"] = trace_id
+            try:
+                from app.services.ai_tracing import public_answer_metrics
+
+                metrics = public_answer_metrics(trace_ctx) or {}
+                if metrics:
+                    done_event["answer_metrics"] = metrics
+            except Exception:
+                pass
             if not stream_completed:
                 done_event["incomplete"] = True
             await websocket.send_json(done_event)
@@ -1104,6 +1152,7 @@ def ask_question(
                 document_id=str(payload.document_id) if payload.document_id else None,
                 request_type="rag",
                 trace_id=incoming,
+                metadata={"transport": "http"},
             )
             trace_id = current_trace_id()
             if request is not None and trace_id:
@@ -1387,6 +1436,7 @@ def ask_question_stream(
             document_id=str(payload.document_id) if payload.document_id else None,
             request_type="rag",
             trace_id=incoming,
+            metadata={"transport": "sse"},
         )
         trace_id = current_trace_id() or (trace_ctx.trace_id if trace_ctx else None)
         if request is not None and trace_id:
@@ -1567,6 +1617,8 @@ def ask_question_stream(
             _rebind_trace()
             if trace_id:
                 yield f"data: {json.dumps({'type': 'meta', 'trace_id': trace_id})}\n\n"
+            # Immediate UI feedback before generator setup / retrieve.
+            yield f"data: {json.dumps({'type': 'status', 'data': 'retrieving'})}\n\n"
 
             _rebind_trace()
             answer_stream = generate_answer_stream(
@@ -1712,6 +1764,15 @@ def ask_question_stream(
                 done_payload["message_id"] = str(assistant_message_id)
             if trace_id:
                 done_payload["trace_id"] = trace_id
+            try:
+                from app.services.ai_tracing import public_answer_metrics
+
+                metrics = public_answer_metrics(trace_ctx) or {}
+                if metrics:
+                    metrics.setdefault("total_ms", elapsed_ms)
+                    done_payload["answer_metrics"] = metrics
+            except Exception:
+                pass
             yield f"data: {json.dumps(done_payload)}\n\n"
         except Exception as exc:
             logger.exception("Streaming RAG failed for session %s: %s", session_id, exc)
@@ -2065,9 +2126,15 @@ def update_quiz_state(
     if msg.role != "assistant":
         raise ValidationException("Quiz state can only be updated on assistant messages")
 
-    sources, usage, llm_provider, response_time_ms, quiz, _attachments = (
-        _parse_message_sources_json(msg.sources_json)
-    )
+    (
+        sources,
+        usage,
+        llm_provider,
+        response_time_ms,
+        quiz,
+        _attachments,
+        answer_metrics,
+    ) = _parse_message_sources_json(msg.sources_json)
     if not quiz:
         raise ValidationException("Message does not contain a quiz")
 
@@ -2096,6 +2163,7 @@ def update_quiz_state(
             usage=usage,
             llm_provider=llm_provider,
             response_time_ms=response_time_ms,
+            answer_metrics=answer_metrics,
         )
     )
     db.commit()

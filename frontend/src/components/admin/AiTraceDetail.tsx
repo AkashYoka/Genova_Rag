@@ -18,6 +18,7 @@ import {
   EmptyState,
   type Tone,
 } from "@/components/admin/console/ConsoleUI";
+import { formatWhen } from "@/lib/admin";
 
 export interface AITraceStep {
   id: string;
@@ -112,21 +113,16 @@ export interface AITraceDetail {
     name: string;
     duration_ms?: number | null;
     status?: string;
+    parallel?: boolean;
   }>;
-}
-
-function formatWhen(iso?: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString(undefined, {
-    year: "numeric",
-    month: "short",
-    day: "numeric",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-  });
+  stage_timeline?: Array<{
+    name: string;
+    duration_ms?: number | null;
+    parallel?: boolean;
+    key?: string;
+    tokens_before?: number | null;
+    tokens_after?: number | null;
+  }>;
 }
 
 function formatMs(ms?: number | null): string {
@@ -406,7 +402,7 @@ export function AiTraceDetail({ detail }: { detail: AITraceDetail }) {
           <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
             <Badge tone={toneFor(detail.status)}>{statusLabel(detail.status)}</Badge>
             <Badge plain>{humanRequestType(detail.request_type)}</Badge>
-            <Badge plain>{formatWhen(detail.created_at)}</Badge>
+            <Badge plain>{formatWhen(detail.created_at, { second: "2-digit" })}</Badge>
             {detail.early_exit ? <Badge tone="warn">Stopped early</Badge> : null}
           </div>
           {detail.early_exit ? (
@@ -848,12 +844,133 @@ export function AiTraceDetail({ detail }: { detail: AITraceDetail }) {
         </div>
       </Card>
 
+      {(() => {
+        const compaction = (detail.metadata?.compaction || null) as Record<string, unknown> | null;
+        if (!compaction || !compaction.triggered) return null;
+        const summarizer = (compaction.summarizer || {}) as Record<string, unknown>;
+        return (
+          <Card
+            title="Context compaction"
+            description="Older turns were summarized into conversation memory. Original messages were kept."
+          >
+            <div className="adm-card__body--pad">
+              <DefinitionList
+                items={[
+                  { term: "Triggered", value: "Yes" },
+                  {
+                    term: "Tokens",
+                    value: `${compaction.tokens_before ?? "—"} → ${compaction.tokens_after ?? "—"}`,
+                  },
+                  {
+                    term: "Compression ratio",
+                    value:
+                      typeof compaction.compression_ratio === "number"
+                        ? Number(compaction.compression_ratio).toFixed(2)
+                        : "—",
+                  },
+                  {
+                    term: "Utilization",
+                    value:
+                      typeof compaction.utilization === "number"
+                        ? `${(Number(compaction.utilization) * 100).toFixed(1)}%`
+                        : "—",
+                  },
+                  {
+                    term: "Summarizer latency",
+                    value: formatMs(
+                      typeof summarizer.latency_ms === "number"
+                        ? Number(summarizer.latency_ms)
+                        : null,
+                    ),
+                  },
+                  {
+                    term: "Fallback digest",
+                    value: summarizer.fallback_digest ? "Yes" : "No",
+                  },
+                  {
+                    term: "Incremental",
+                    value: compaction.incremental ? "Yes" : "No",
+                  },
+                ]}
+              />
+            </div>
+          </Card>
+        );
+      })()}
+
+      {detail.stage_timeline && detail.stage_timeline.length > 0 ? (
+        <Card
+          title="Retrieval stage timeline"
+          description="Parallel ChromaDB + BM25 use wall-clock time; overlapping component times are labeled."
+        >
+          <div className="adm-card__body--pad adm-stack" style={{ gap: 10 }}>
+            {detail.stage_timeline.map((part) => {
+              const max = Math.max(
+                1,
+                ...detail.stage_timeline!.map((p) => Number(p.duration_ms || 0)),
+              );
+              const width = part.duration_ms
+                ? Math.max(4, Math.round((Number(part.duration_ms) / max) * 100))
+                : 0;
+              return (
+                <div key={`${part.key || part.name}`}>
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      fontSize: 13,
+                      marginBottom: 4,
+                      gap: 8,
+                    }}
+                  >
+                    <span>
+                      {part.name}
+                      {part.parallel ? (
+                        <>
+                          {" "}
+                          <Badge plain>parallel</Badge>
+                        </>
+                      ) : null}
+                    </span>
+                    <span className="adm-muted">{formatMs(part.duration_ms)}</span>
+                  </div>
+                  <div
+                    style={{
+                      height: 8,
+                      borderRadius: 4,
+                      background: "var(--adm-border)",
+                      overflow: "hidden",
+                    }}
+                  >
+                    <div
+                      style={{
+                        height: "100%",
+                        width: `${width}%`,
+                        background: part.parallel
+                          ? "var(--adm-warn, #c28b2a)"
+                          : "var(--adm-primary, #2f6fed)",
+                      }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </Card>
+      ) : null}
+
       {detail.duration_breakdown && detail.duration_breakdown.length > 0 ? (
         <Card title="Time breakdown">
           <div className="adm-card__body--pad adm-stack" style={{ gap: 10 }}>
             {detail.duration_breakdown.map((part) => (
-              <div key={part.name} style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-                <span>{part.name}</span>
+              <div
+                key={part.name}
+                style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}
+              >
+                <span>
+                  {part.name}
+                  {part.parallel ? <span className="adm-muted"> · overlapping</span> : null}
+                </span>
                 <span className="adm-muted">{formatMs(part.duration_ms)}</span>
               </div>
             ))}

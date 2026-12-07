@@ -37,6 +37,26 @@ export interface LlmUsage {
   provider?: string;
 }
 
+/** User-safe Answer Details metrics (no internal scores / prompts). */
+export interface AnswerMetrics {
+  total_ms?: number | null;
+  retrieval_ms?: number | null;
+  embed_ms?: number | null;
+  rerank_ms?: number | null;
+  hydrate_ms?: number | null;
+  generation_ms?: number | null;
+  documents_referenced?: string[];
+  sources_used?: number | null;
+  model?: string | null;
+  provider?: string | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  compaction_triggered?: boolean | null;
+  compaction_tokens_before?: number | null;
+  compaction_tokens_after?: number | null;
+  compaction_ratio?: number | null;
+}
+
 export interface QuizOption {
   id: string;
   text: string;
@@ -88,6 +108,7 @@ export interface ChatMsg {
   response_time_ms?: number;
   usage?: LlmUsage;
   llm_provider?: string;
+  answer_metrics?: AnswerMetrics | null;
   quiz?: QuizPayload | null;
 }
 
