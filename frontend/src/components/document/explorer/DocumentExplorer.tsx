@@ -5,23 +5,13 @@ import Link from "next/link";
 import {
   AlertCircle,
   ArrowLeft,
-  List,
-  ListTree,
   MessageSquare,
   RefreshCw,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { cn } from "@/lib/utils";
 import {
   clearHierarchyCache,
   collectAllTables,
@@ -42,7 +32,6 @@ import {
 } from "@/lib/hierarchy-tree-model";
 import { queueDocChat } from "@/lib/chat-attachments";
 import type {
-  ContentsViewMode,
   DocumentHierarchyResponse,
   DocumentIndexStatusResponse,
   ExplorerSelection,
@@ -50,10 +39,8 @@ import type {
   HierarchyChunk,
   RelatedSectionsResponse,
   SectionTableMeta,
-  SectionTreeNode,
 } from "@/types/document-hierarchy";
-import { ContentsList } from "./ContentsList";
-import { HierarchyTreeMap } from "./HierarchyTreeMap";
+import { HierarchyExplorer } from "./HierarchyExplorer";
 import { HowToRead } from "./HowToRead";
 import { SectionDetailPanel } from "./SectionDetailPanel";
 import { TablesPanel } from "./TablesPanel";
@@ -81,7 +68,6 @@ export function DocumentExplorer({
   });
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [tab, setTab] = useState<ExplorerTab>("contents");
-  const [viewMode, setViewMode] = useState<ContentsViewMode>("list");
 
   const [chunks, setChunks] = useState<HierarchyChunk[]>([]);
   const [sectionTables, setSectionTables] = useState<SectionTableMeta[]>([]);
@@ -215,11 +201,17 @@ export function DocumentExplorer({
     return findSectionPath(hierarchy.sections, selectedSectionId);
   }, [hierarchy, selectedSectionId]);
 
-  const partNumber = useMemo(() => {
-    if (!selectedSectionId) return 0;
-    const idx = flatSections.findIndex((s) => s.section_id === selectedSectionId);
-    return idx >= 0 ? idx + 1 : 0;
-  }, [flatSections, selectedSectionId]);
+  const partNumberById = useMemo(() => {
+    const map: Record<string, number> = {};
+    flatSections.forEach((section, index) => {
+      map[section.section_id] = index + 1;
+    });
+    return map;
+  }, [flatSections]);
+
+  const partNumber = selectedSectionId
+    ? partNumberById[selectedSectionId] ?? 0
+    : 0;
 
   useEffect(() => {
     if (!selectedSectionId) {
@@ -299,6 +291,17 @@ export function DocumentExplorer({
   useEffect(() => {
     if (tab === "tables" && !showTablesTab) setTab("contents");
   }, [tab, showTablesTab]);
+
+  const expandAllSections = useCallback(() => {
+    if (!hierarchy) return;
+    setExpandedIds((prev) => {
+      const ids = collectExpandableSectionIds(hierarchy.sections);
+      if (ids.length === prev.size && ids.every((id) => prev.has(id))) {
+        return prev;
+      }
+      return new Set(ids);
+    });
+  }, [hierarchy]);
 
   const onToggleExpand = (sectionId: string) => {
     setExpandedIds((prev) => {
@@ -388,10 +391,8 @@ export function DocumentExplorer({
 
   if (!hierarchy) return null;
 
-  const showingDetail = Boolean(selectedSection) && tab === "contents";
-  const isTreeMap = tab === "contents" && viewMode === "tree";
-  const showInlineDetail = showingDetail && !isTreeMap;
-  const treeDetailOpen = isTreeMap && Boolean(selectedSection);
+  const isTreeMap = tab === "contents";
+  const showInlineDetail = Boolean(selectedSection) && !isTreeMap;
 
   const detailPanel = selectedSection ? (
     <SectionDetailPanel
@@ -422,8 +423,8 @@ export function DocumentExplorer({
 
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--gd-ground)]">
-      <header className="shrink-0 border-b border-[var(--gd-border)] bg-[var(--gd-surface)] px-4 py-3 md:px-6">
-        <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+      <header className="shrink-0 border-b border-[var(--gd-border)] bg-[var(--gd-surface)] px-4 py-2 md:px-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
             <div className="flex items-center gap-2 text-xs text-[var(--gd-muted)]">
               <Link
@@ -473,79 +474,64 @@ export function DocumentExplorer({
         {error ? (
           <p className="mb-2 text-xs text-[var(--gd-warning)]">{error}</p>
         ) : null}
-
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <Tabs
-            value={tab}
-            onValueChange={(value) => setTab(value as ExplorerTab)}
-          >
-            <TabsList variant="line" className="h-9 justify-start gap-1">
-              <TabsTrigger value="contents">
-                Contents ({hierarchy.section_count})
-              </TabsTrigger>
-              {showTablesTab ? (
-                <TabsTrigger value="tables">Tables ({tableCount})</TabsTrigger>
-              ) : null}
-            </TabsList>
-          </Tabs>
-
-          {tab === "contents" ? (
-            <div className="inline-flex rounded-lg border border-[var(--gd-border)] bg-[var(--gd-raised)]/50 p-0.5">
-              <button
-                type="button"
-                onClick={() => setViewMode("list")}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs cursor-pointer",
-                  viewMode === "list"
-                    ? "bg-[var(--gd-surface)] font-medium text-[var(--gd-text)] shadow-sm"
-                    : "text-[var(--gd-muted)] hover:text-[var(--gd-text)]",
-                )}
-              >
-                <List className="h-3.5 w-3.5" />
-                List
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode("tree")}
-                className={cn(
-                  "inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-xs cursor-pointer",
-                  viewMode === "tree"
-                    ? "bg-[var(--gd-surface)] font-medium text-[var(--gd-text)] shadow-sm"
-                    : "text-[var(--gd-muted)] hover:text-[var(--gd-text)]",
-                )}
-              >
-                <ListTree className="h-3.5 w-3.5" />
-                Tree
-              </button>
-            </div>
-          ) : null}
-        </div>
       </header>
 
       {isTreeMap ? (
-        <div className="relative min-h-0 flex-1 bg-[var(--gd-surface)]">
-          <HierarchyTreeMap
-            documentName={documentName}
-            pageCount={resolvedPageCount}
-            partCount={hierarchy.section_count}
-            sections={hierarchy.sections}
-            expandedIds={expandedIds}
-            selectedSectionId={selectedSectionId}
-            selectedChunkId={
-              selection.kind === "chunk" ? selection.chunkId : null
-            }
-            chunksBySection={chunksBySection}
-            loadingBySection={loadingBySection}
-            onToggleExpand={onToggleExpand}
-            onSelectSection={selectSection}
-            onSelectChunk={selectTreeChunk}
-            onExpandAll={() =>
-              setExpandedIds(
-                new Set(collectExpandableSectionIds(hierarchy.sections)),
-              )
-            }
-            onCollapseAll={() => setExpandedIds(new Set())}
-          />
+        <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(280px,0.82fr)_minmax(420px,1.18fr)]">
+          <div className="min-h-[42vh] min-w-0 border-b border-[var(--gd-border)] lg:min-h-0 lg:border-r lg:border-b-0">
+            <HierarchyExplorer
+              documentName={documentName}
+              pageCount={resolvedPageCount}
+              partCount={hierarchy.section_count}
+              chunkCount={hierarchy.chunk_count}
+              partNumbers={partNumberById}
+              sections={hierarchy.sections}
+              expandedIds={expandedIds}
+              selectedSectionId={selectedSectionId}
+              selectedChunkId={
+                selection.kind === "chunk" ? selection.chunkId : null
+              }
+              chunksBySection={chunksBySection}
+              loadingBySection={loadingBySection}
+              onToggleExpand={onToggleExpand}
+              onSelectDocument={() => setSelection({ kind: "document" })}
+              onSelectSection={selectSection}
+              onSelectChunk={selectTreeChunk}
+              onExpandAll={expandAllSections}
+              onCollapseAll={() => setExpandedIds(new Set())}
+              onSearchActive={(active) => {
+                if (active) expandAllSections();
+              }}
+            />
+          </div>
+          <aside className="min-h-0 min-w-0 overflow-y-auto bg-[var(--gd-ground)] px-4 py-4 md:px-5">
+            {selectedSection ? (
+              detailPanel
+            ) : (
+              <div className="rounded-lg border border-[var(--gd-border)] bg-[var(--gd-surface)] p-4">
+                <h2 className="text-sm font-semibold text-[var(--gd-text)]">
+                  {documentName}
+                </h2>
+                <p className="mt-1 text-[13px] leading-relaxed text-[var(--gd-muted)]">
+                  This document is split into {hierarchy.section_count} section
+                  {hierarchy.section_count === 1 ? "" : "s"} and{" "}
+                  {hierarchy.chunk_count} passage
+                  {hierarchy.chunk_count === 1 ? "" : "s"}
+                  {resolvedPageCount != null
+                    ? ` across ${resolvedPageCount} pages`
+                    : ""}
+                  . Open a section to see the passages that belong to it.
+                </p>
+                <button
+                  type="button"
+                  className="mt-3 text-[13px] text-[var(--gd-accent)] hover:underline"
+                  onClick={() => setSelection({ kind: "document" })}
+                >
+                  Back to document
+                </button>
+              </div>
+            )}
+          </aside>
         </div>
       ) : (
         <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(300px,440px)_minmax(0,1fr)]">
@@ -558,25 +544,11 @@ export function DocumentExplorer({
                   onSelectSection={selectSection}
                 />
               </div>
-            ) : (
-              <div className="h-[min(48vh,420px)] min-h-0 overflow-y-auto lg:h-full">
-                <ContentsList
-                  sections={flatSections}
-                  selectedSectionId={selectedSectionId}
-                  onSelectSection={selectSection}
-                />
-              </div>
-            )}
+            ) : null}
           </aside>
 
           <main className="min-h-0 overflow-y-auto px-4 py-5 md:px-8 md:py-6">
-            {tab === "tables" && !selectedSection ? (
-              <div className="mx-auto max-w-xl">
-                <HowToRead />
-              </div>
-            ) : null}
-
-            {tab === "contents" && !showInlineDetail ? (
+            {!selectedSection ? (
               <div className="mx-auto max-w-xl">
                 <HowToRead />
               </div>
@@ -586,49 +558,6 @@ export function DocumentExplorer({
           </main>
         </div>
       )}
-
-      <Dialog
-        open={treeDetailOpen}
-        onOpenChange={(open) => {
-          if (!open) setSelection({ kind: "document" });
-        }}
-      >
-        <DialogContent
-          showCloseButton
-          className="flex h-[min(92vh,880px)] w-[calc(100vw-1rem)] max-w-4xl flex-col gap-0 overflow-hidden p-0 sm:max-w-4xl"
-        >
-          <DialogHeader className="shrink-0 border-b border-[var(--gd-border)] px-5 py-3 pr-12 text-left">
-            <DialogTitle className="truncate text-base">
-              {selectedSection?.title || "Part details"}
-            </DialogTitle>
-            <DialogDescription className="text-xs text-[var(--gd-muted)]">
-              {[
-                partNumber
-                  ? `Part ${partNumber} of ${flatSections.length || hierarchy.section_count}`
-                  : null,
-                selectedSection
-                  ? [
-                      selectedSection.page_start != null
-                        ? `p. ${selectedSection.page_start}`
-                        : null,
-                      selectedSection.page_end != null &&
-                      selectedSection.page_end !== selectedSection.page_start
-                        ? `–${selectedSection.page_end}`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join("") || null
-                  : null,
-              ]
-                .filter(Boolean)
-                .join(" · ")}
-            </DialogDescription>
-          </DialogHeader>
-          <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-            {detailPanel}
-          </div>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 }

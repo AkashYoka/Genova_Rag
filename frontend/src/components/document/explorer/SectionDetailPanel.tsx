@@ -20,7 +20,7 @@ const exploreMarkdownComponents: Components = {
   ...markdownComponents,
   table: ({ children }) => (
     <div className="explore-table-wrap my-3 w-full max-w-full overflow-x-auto rounded-lg border border-[var(--gd-border)]">
-      <table className="genova-data-table w-max min-w-full border-collapse text-left text-sm">
+      <table className="genova-data-table w-full min-w-full border-collapse text-left text-sm">
         {children}
       </table>
     </div>
@@ -31,12 +31,12 @@ const exploreMarkdownComponents: Components = {
     </thead>
   ),
   th: ({ children }) => (
-    <th className="border border-[var(--gd-border)] px-2.5 py-2 text-left align-top text-xs font-semibold whitespace-nowrap">
+    <th className="border border-[var(--gd-border)] px-2.5 py-2 text-left align-top text-xs font-semibold break-words">
       {children}
     </th>
   ),
   td: ({ children }) => (
-    <td className="border border-[var(--gd-border)] px-2.5 py-2 align-top text-xs whitespace-nowrap">
+    <td className="border border-[var(--gd-border)] px-2.5 py-2 align-top text-xs break-words">
       {children}
     </td>
   ),
@@ -61,6 +61,14 @@ interface SectionDetailPanelProps {
   onBackToParent?: () => void;
 }
 
+function displayChunkContent(content: string): string {
+  const factsAt = content.search(/\nTable facts:\s*\n/i);
+  if (factsAt >= 0 && /\|.+\|/.test(content.slice(0, factsAt))) {
+    return content.slice(0, factsAt).trim();
+  }
+  return content;
+}
+
 function looksLikeMarkdownTable(content: string): boolean {
   const lines = content.split("\n").map((l) => l.trim()).filter(Boolean);
   if (lines.length < 2) return false;
@@ -80,7 +88,7 @@ function ChunkReader({
   const isTable = String(chunk.chunk_type || "")
     .toLowerCase()
     .includes("table");
-  const content = chunk.content || "";
+  const content = displayChunkContent(chunk.content || "");
   const renderAsMarkdown = isTable || looksLikeMarkdownTable(content);
 
   return (
@@ -99,7 +107,7 @@ function ChunkReader({
         {page ? ` · ${page}` : ""}
       </div>
       {renderAsMarkdown ? (
-        <div className="max-h-[min(64vh,640px)] overflow-auto rounded-lg border border-[var(--gd-border)] bg-[var(--gd-surface)] p-4 text-[var(--gd-text)]">
+        <div className="min-w-0 rounded-lg border border-[var(--gd-border)] bg-[var(--gd-surface)] p-4 text-[var(--gd-text)]">
           <MarkdownContent
             content={content || "(empty)"}
             className="explore-chunk-prose text-sm leading-relaxed"
@@ -107,7 +115,7 @@ function ChunkReader({
           />
         </div>
       ) : (
-        <pre className="max-h-[min(64vh,640px)] overflow-auto whitespace-pre-wrap rounded-lg border border-[var(--gd-border)] bg-[var(--gd-surface)] p-5 font-[family-name:var(--font-geist-mono),ui-monospace,monospace] text-[13px] leading-relaxed text-[var(--gd-text)]">
+        <pre className="whitespace-pre-wrap rounded-lg border border-[var(--gd-border)] bg-[var(--gd-surface)] p-5 font-[family-name:var(--font-geist-mono),ui-monospace,monospace] text-[13px] leading-relaxed text-[var(--gd-text)]">
           {content || "(empty)"}
         </pre>
       )}

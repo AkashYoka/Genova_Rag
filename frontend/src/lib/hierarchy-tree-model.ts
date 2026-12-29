@@ -32,6 +32,10 @@ export type EnrichedTreeNode = {
   sectionId?: string;
   chunkId?: string;
   tableId?: string;
+  partNumber?: number;
+  nestedSectionCount?: number;
+  passageCount?: number;
+  tableCount?: number;
   childCount: number;
   children: EnrichedTreeNode[];
 };
@@ -159,7 +163,7 @@ function buildContentLeaves(
           ? `${matchedTable.n_rows}×${matchedTable.n_cols}`
           : undefined;
       leaves.push({
-        id: `chunk:${chunk.chunk_id}`,
+        id: `chunk:${section.section_id}:${chunk.chunk_id}`,
         kind: "table",
         title: tableTitle(matchedTable, chunk, index),
         subtitle: shape ? `Table · ${shape}` : "Table",
@@ -177,7 +181,7 @@ function buildContentLeaves(
     }
 
     leaves.push({
-      id: `chunk:${chunk.chunk_id}`,
+      id: `chunk:${section.section_id}:${chunk.chunk_id}`,
       kind: "paragraph",
       title: paragraphTitle(chunk, index),
       subtitle: "Paragraph",
@@ -227,6 +231,7 @@ function enrichSection(
     expandedIds: Set<string>;
     chunksBySection: SectionChunksMap;
     loadingBySection: SectionChunksLoading;
+    partNumbers: Record<string, number>;
   },
 ): EnrichedTreeNode {
   const expanded = opts.expandedIds.has(section.section_id);
@@ -247,10 +252,10 @@ function enrichSection(
   }
 
   const children = expanded ? [...childSections, ...contentLeaves] : [];
-  const latentChildren =
-    childSections.length +
-    (section.tables?.length ?? 0) +
-    (section.chunk_count ?? 0);
+  const nestedSectionCount = childSections.length;
+  const tableCount = section.tables?.length ?? 0;
+  const passageCount = section.chunk_count ?? 0;
+  const latentChildren = nestedSectionCount + tableCount + passageCount;
 
   return {
     id: section.section_id,
@@ -265,25 +270,54 @@ function enrichSection(
     pageLabel: formatPageRange(section.page_start, section.page_end),
     preview: section.summary ? previewText(section.summary, 120) : undefined,
     sectionId: section.section_id,
+    partNumber: opts.partNumbers[section.section_id],
+    nestedSectionCount,
+    passageCount,
+    tableCount,
     childCount: latentChildren,
     children,
   };
+}
+
+export function sectionChildSummary(node: EnrichedTreeNode): string | null {
+  if (node.kind !== "section") return null;
+  const parts: string[] = [];
+  const nested = node.nestedSectionCount ?? 0;
+  const passages = node.passageCount ?? 0;
+  const tables = node.tableCount ?? 0;
+  if (nested > 0) {
+    parts.push(`${nested} subsection${nested === 1 ? "" : "s"}`);
+  }
+  if (passages > 0) {
+    parts.push(`${passages} passage${passages === 1 ? "" : "s"}`);
+  }
+  if (tables > 0) {
+    parts.push(`${tables} table${tables === 1 ? "" : "s"}`);
+  }
+  if (!parts.length && node.childCount > 0) {
+    parts.push(`${node.childCount} item${node.childCount === 1 ? "" : "s"}`);
+  }
+  return parts.length ? parts.join(" · ") : null;
 }
 
 export function buildEnrichedTree(opts: {
   documentName: string;
   pageCount?: number | null;
   sectionCount: number;
+  chunkCount?: number;
   sections: SectionTreeNode[];
   expandedIds: Set<string>;
   chunksBySection: SectionChunksMap;
   loadingBySection: SectionChunksLoading;
+  partNumbers?: Record<string, number>;
 }): EnrichedTreeNode {
+  const partNumbers = opts.partNumbers ?? {};
   const children = opts.sections.map((section) =>
     enrichSection(section, {
       expandedIds: opts.expandedIds,
       chunksBySection: opts.chunksBySection,
       loadingBySection: opts.loadingBySection,
+      partNumbers,
     }),
   );
 
@@ -293,10 +327,15 @@ export function buildEnrichedTree(opts: {
     title: opts.documentName,
     subtitle: [
       `${opts.sectionCount} section${opts.sectionCount === 1 ? "" : "s"}`,
+      opts.chunkCount != null
+        ? `${opts.chunkCount} passage${opts.chunkCount === 1 ? "" : "s"}`
+        : null,
       opts.pageCount != null ? `${opts.pageCount} pages` : null,
     ]
       .filter(Boolean)
       .join(" · "),
+    nestedSectionCount: children.length,
+    passageCount: opts.chunkCount,
     childCount: children.length,
     children,
   };
@@ -308,4 +347,124 @@ export function countVisibleNodes(root: EnrichedTreeNode): number {
     total += countVisibleNodes(child);
   }
   return total;
+}
+
+export type HierarchyKindFilter = "all" | "section" | "paragraph" | "table";
+
+export type HierarchyRow = {
+  node: EnrichedTreeNode;
+  depth: number;
+  parentId: string | null;
+  ancestorIds: string[];
+  ancestorContinues: boolean[];
+  isLast: boolean;
+  siblingIndex: number;
+  siblingCount: number;
+};
+
+export function flattenEnrichedTree(
+  root: EnrichedTreeNode,
+  depth = 0,
+  parentId: string | null = null,
+  ancestorIds: string[] = [],
+  ancestorContinues: boolean[] = [],
+  isLast = true,
+  siblingIndex = 0,
+  siblingCount = 1,
+): HierarchyRow[] {
+  const rows: HierarchyRow[] = [
+    {
+      node: root,
+      depth,
+      parentId,
+      ancestorIds,
+      ancestorContinues,
+      isLast,
+      siblingIndex,
+      siblingCount,
+    },
+  ];
+  const nextAncestors = [...ancestorIds, root.id];
+  const childContinues =
+    depth === 0 ? [] : [...ancestorContinues, !isLast];
+  root.children.forEach((child, index) => {
+    rows.push(
+      ...flattenEnrichedTree(
+        child,
+        depth + 1,
+        root.id,
+        nextAncestors,
+        childContinues,
+        index === root.children.length - 1,
+        index,
+        root.children.length,
+      ),
+    );
+  });
+  return rows;
+}
+
+export function hierarchyNodeHaystack(node: EnrichedTreeNode): string {
+  return [
+    node.title,
+    node.subtitle,
+    node.preview,
+    node.pageLabel,
+    node.chunkId,
+    node.tableId,
+    node.sectionId,
+    node.tableHeaders?.join(" "),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+}
+
+export function nodeMatchesQuery(
+  node: EnrichedTreeNode,
+  query: string,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  return hierarchyNodeHaystack(node).includes(needle);
+}
+
+export function nodeMatchesKind(
+  node: EnrichedTreeNode,
+  filter: HierarchyKindFilter,
+): boolean {
+  if (filter === "all" || node.kind === "document" || node.kind === "loading") {
+    return true;
+  }
+  return node.kind === filter;
+}
+
+/** Node ids that match search/filter, plus every ancestor needed to keep the path visible. */
+export function collectVisibleMatchIds(
+  root: EnrichedTreeNode,
+  query: string,
+  filter: HierarchyKindFilter,
+): Set<string> | null {
+  const searching = Boolean(query.trim()) || filter !== "all";
+  if (!searching) return null;
+
+  const visible = new Set<string>();
+  const walk = (node: EnrichedTreeNode, ancestors: string[]): boolean => {
+    const selfMatch =
+      node.kind !== "document" &&
+      nodeMatchesQuery(node, query) &&
+      nodeMatchesKind(node, filter);
+    let descendantMatch = false;
+    for (const child of node.children) {
+      if (walk(child, [...ancestors, node.id])) descendantMatch = true;
+    }
+    if (selfMatch || descendantMatch || node.kind === "document") {
+      visible.add(node.id);
+      for (const id of ancestors) visible.add(id);
+      return true;
+    }
+    return false;
+  };
+  walk(root, []);
+  return visible;
 }

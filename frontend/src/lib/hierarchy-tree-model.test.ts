@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
   buildEnrichedTree,
   collectExpandableSectionIds,
+  collectVisibleMatchIds,
   countVisibleNodes,
+  flattenEnrichedTree,
   sectionHasExpandableContent,
 } from "./hierarchy-tree-model";
 import type { SectionTreeNode } from "@/types/document-hierarchy";
@@ -148,5 +150,44 @@ describe("hierarchy-tree-model", () => {
     });
     expect(root.children[0].children).toHaveLength(0);
     expect(root.children[0].childCount).toBeGreaterThan(0);
+  });
+
+  it("flattens visible rows with parent links and keeps search ancestors", () => {
+    const root = buildEnrichedTree({
+      documentName: "xolair_prescribing.pdf",
+      pageCount: 72,
+      sectionCount: 3,
+      sections,
+      expandedIds: new Set(["sec_root", "sec_child", "sec_grand"]),
+      chunksBySection: {
+        sec_grand: [
+          {
+            chunk_id: "c_grand",
+            document_id: "d1",
+            section_id: "sec_grand",
+            chunk_index: 0,
+            chunk_type: "text",
+            page_start: 3,
+            content: "Adult patients 12 years and older.",
+          },
+        ],
+      },
+      loadingBySection: {},
+    });
+
+    const rows = flattenEnrichedTree(root);
+    expect(rows[0].node.kind).toBe("document");
+    expect(rows.some((row) => row.node.id === "sec_grand" && row.depth === 3)).toBe(
+      true,
+    );
+    const adult = rows.find((row) => row.node.id === "sec_grand");
+    expect(adult?.ancestorContinues).toEqual([false, false]);
+    expect(adult?.isLast).toBe(false);
+
+    const matches = collectVisibleMatchIds(root, "Adult patients", "all");
+    expect(matches?.has("chunk:sec_grand:c_grand")).toBe(true);
+    expect(matches?.has("sec_grand")).toBe(true);
+    expect(matches?.has("sec_child")).toBe(true);
+    expect(matches?.has("sec_root")).toBe(true);
   });
 });

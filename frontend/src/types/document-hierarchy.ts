@@ -127,8 +127,6 @@ export interface RelatedSectionsResponse {
 
 export type ExplorerTab = "contents" | "tables";
 
-export type ContentsViewMode = "list" | "tree";
-
 export type ExplorerSelection =
   | { kind: "document" }
   | { kind: "section"; sectionId: string }

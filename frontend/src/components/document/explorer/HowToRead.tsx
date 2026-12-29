@@ -10,16 +10,8 @@ export function HowToRead() {
         <div>
           <dt className="font-medium text-[var(--gd-text)]">Contents</dt>
           <dd className="mt-1 text-[var(--gd-muted)]">
-            Lists document parts in reading order. Click a part to open its
-            summary and source text.
-          </dd>
-        </div>
-        <div>
-          <dt className="font-medium text-[var(--gd-text)]">List and Tree</dt>
-          <dd className="mt-1 text-[var(--gd-muted)]">
-            List is a flat numbered index. Tree is a visual map of document
-            parts, nested sections, paragraphs, and tables — not an entity
-            knowledge graph.
+            Shows the document as a nested outline. Each section contains its
+            subsections, passages, and tables.
           </dd>
         </div>
         <div>

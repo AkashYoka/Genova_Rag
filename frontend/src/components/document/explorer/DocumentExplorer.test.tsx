@@ -22,36 +22,6 @@ vi.mock("@/lib/chat-attachments", () => ({
   queueDocChat: vi.fn(),
 }));
 
-vi.mock("next-themes", () => ({
-  useTheme: () => ({ theme: "light", resolvedTheme: "light", setTheme: vi.fn() }),
-}));
-
-vi.mock("@xyflow/react", () => {
-  const React = require("react") as typeof import("react");
-  return {
-    ReactFlowProvider: ({ children }: { children: React.ReactNode }) =>
-      React.createElement(React.Fragment, null, children),
-    ReactFlow: () =>
-      React.createElement("div", { "data-testid": "hierarchy-tree-map" }),
-    Background: () => null,
-    Controls: () => null,
-    MiniMap: () => null,
-    Handle: () => null,
-    MarkerType: { ArrowClosed: "arrowclosed" },
-    Position: { Top: "top", Bottom: "bottom", Left: "left", Right: "right" },
-    useEdgesState: () => [[], vi.fn(), vi.fn()],
-    useNodesState: () => [[], vi.fn(), vi.fn()],
-    useReactFlow: () => ({
-      fitView: vi.fn(() => Promise.resolve()),
-      setViewport: vi.fn(() => Promise.resolve()),
-      setCenter: vi.fn(() => Promise.resolve()),
-      getViewport: () => ({ x: 0, y: 0, zoom: 0.85 }),
-      getNodes: () => [],
-    }),
-    useViewport: () => ({ x: 0, y: 0, zoom: 0.85 }),
-  };
-});
-
 import {
   fetchDocumentHierarchy,
   fetchDocumentIndexStatus,
@@ -158,7 +128,7 @@ describe("DocumentExplorer", () => {
     });
   });
 
-  it("shows numbered contents and opens a readable part detail", async () => {
+  it("opens the tree outline and toggles expand all", async () => {
     const user = userEvent.setup();
     render(
       <DocumentExplorer
@@ -174,28 +144,34 @@ describe("DocumentExplorer", () => {
       ).toBeInTheDocument();
     });
 
-    expect(screen.getByText("How to read this page")).toBeInTheDocument();
-    expect(screen.getByText(/1\./)).toBeInTheDocument();
-    expect(screen.getAllByText("Executive Summary").length).toBeGreaterThan(0);
-    expect(screen.getByText("List")).toBeInTheDocument();
-    expect(screen.getByText("Tree")).toBeInTheDocument();
+    expect(screen.queryByText("List")).not.toBeInTheDocument();
+    expect(screen.queryByText("Tree")).not.toBeInTheDocument();
+    expect(screen.getByTestId("hierarchy-explorer")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("tree", { name: /sample_report.pdf hierarchy/i }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText(/Executive Summary/).length).toBeGreaterThan(0);
+    expect(screen.queryByText("Key Metrics")).not.toBeInTheDocument();
 
-    await user.click(screen.getAllByText("Key Metrics")[0]);
+    await user.click(screen.getByRole("button", { name: "Expand all" }));
+    expect(await screen.findByText(/Key Metrics/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Collapse all" })).toBeInTheDocument();
 
+    await user.click(screen.getAllByText(/Key Metrics/)[0]);
     expect(await screen.findByText("In short")).toBeInTheDocument();
     expect(screen.getByText("Metrics overview.")).toBeInTheDocument();
-    expect(screen.getByText("Metric narrative content.")).toBeInTheDocument();
+    expect(
+      (await screen.findAllByText("Metric narrative content.")).length,
+    ).toBeGreaterThan(0);
     expect(screen.getAllByText("Revenue by quarter").length).toBeGreaterThan(0);
     expect(screen.getByText("Related from")).toBeInTheDocument();
     expect(screen.queryByText(/knowledge graph/i)).not.toBeInTheDocument();
 
-    await user.click(screen.getByText("Tree"));
-    expect(screen.getByTestId("hierarchy-tree-map")).toBeInTheDocument();
-    expect(screen.getByText("List")).toBeInTheDocument();
-    // Tree mode opens part details in a modal so the map keeps full width.
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Collapse all" }));
     expect(
-      screen.queryByText(/Click a part to read summary/i),
+      screen.queryByRole("treeitem", { name: /Key Metrics/ }),
     ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Expand all" })).toBeInTheDocument();
   });
 });
