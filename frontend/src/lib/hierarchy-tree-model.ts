@@ -54,7 +54,7 @@ function paragraphTitle(chunk: HierarchyChunk, index: number): string {
     .trim();
   if (!raw) return `Paragraph ${index + 1}`;
   const first = raw.split(/(?<=[.!?])\s+/)[0] || raw;
-  return first.length > 72 ? `${first.slice(0, 70)}…` : first;
+  return first.length > 160 ? `${first.slice(0, 158)}…` : first;
 }
 
 function tableTitle(
@@ -69,7 +69,7 @@ function tableTitle(
     .map((line) => line.trim())
     .find((line) => line && !line.startsWith("|") && !line.startsWith("-"));
   if (fromChunk && !fromChunk.startsWith("#")) {
-    return fromChunk.length > 72 ? `${fromChunk.slice(0, 70)}…` : fromChunk;
+    return fromChunk.length > 160 ? `${fromChunk.slice(0, 158)}…` : fromChunk;
   }
   return table?.table_id || chunk?.table_ids?.[0] || `Table ${index + 1}`;
 }

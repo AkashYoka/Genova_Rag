@@ -50,6 +50,23 @@ function purgeLegacyJwtStorage(): void {
   localStorage.removeItem("refresh_token");
 }
 
+export type CloudBrowseItem = {
+  provider: string;
+  file_id: string;
+  name: string;
+  mime_type: string;
+  size: number | null;
+  modified_at: string | null;
+  folder_id: string | null;
+  is_folder: boolean;
+  is_pdf: boolean;
+  path: string | null;
+  page_count: number | null;
+  imported?: boolean;
+  document_id?: string | null;
+  document_status?: string | null;
+};
+
 class ApiClient {
   private baseUrl: string;
   /** Guards against multiple concurrent refresh attempts */
@@ -600,6 +617,156 @@ class ApiClient {
     const filename = /filename="?([^";]+)"?/.exec(disposition)?.[1] ?? null;
     const blob = await res.blob();
     return { blob, filename };
+  }
+
+  cloudSourceStatus() {
+    return this.get<{
+      providers: Array<{
+        provider: "drive" | "dropbox" | "onedrive";
+        connected: boolean;
+        configured: boolean;
+        display_name: string | null;
+        email: string | null;
+        account_id: string | null;
+        folders: number;
+        documents: number;
+      }>;
+    }>("/api/v1/cloud-sources/status");
+  }
+
+  browseCloudSource(params: {
+    provider: string;
+    folder_id?: string;
+    access_mode: "oauth" | "public";
+    public_url?: string;
+    search?: string;
+    sort?: string;
+    file_type?: string;
+    page?: number;
+    page_size?: number;
+  }) {
+    const query = new URLSearchParams();
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== "") query.set(key, String(value));
+    });
+    return this.get<{
+      provider: string;
+      folder_id: string;
+      folder_name: string;
+      items: CloudBrowseItem[];
+      page: number;
+      page_size: number;
+      total: number;
+      has_more: boolean;
+    }>(`/api/v1/cloud-sources/browse?${query.toString()}`);
+  }
+
+  inspectCloudPublicLink(url: string, provider?: string) {
+    return this.post<{
+      provider: "drive" | "dropbox" | "onedrive";
+      folder_id: string;
+      folder_name: string;
+      public_url: string;
+      item_count: number;
+      pdf_count: number;
+      folder_count: number;
+    }>("/api/v1/cloud-sources/public-link", { url, provider });
+  }
+
+  previewCloudFile(params: {
+    provider: string;
+    file_id: string;
+    access_mode: "oauth" | "public";
+    public_url?: string;
+    path?: string | null;
+    name?: string;
+  }) {
+    const query = new URLSearchParams();
+    Object.entries(params).forEach(([key, value]) => {
+      if (value !== undefined && value !== null && value !== "") {
+        query.set(key, String(value));
+      }
+    });
+    return this.getBlob(`/api/v1/cloud-sources/preview?${query.toString()}`);
+  }
+
+  importCloudFiles(body: {
+    provider: string;
+    access_mode: "oauth" | "public";
+    folder_id?: string;
+    folder_name?: string;
+    public_url?: string;
+    retry_failed?: boolean;
+    files: Array<{
+      file_id: string;
+      name: string;
+      path?: string | null;
+      modified_at?: string | null;
+    }>;
+  }) {
+    return this.post<{
+      queued: number;
+      duplicates: number;
+      failed: number;
+      results: Array<{
+        file_id: string;
+        name: string;
+        status: string;
+        document_id?: string;
+        document_status?: string;
+        error?: string | null;
+      }>;
+    }>("/api/v1/cloud-sources/import", body);
+  }
+
+  cloudImportStatus(documentIds: string[]) {
+    return this.post<{
+      documents: Array<{
+        document_id: string;
+        status: string;
+        processing_progress: number;
+        processing_stage: string | null;
+        error_message: string | null;
+        original_name: string | null;
+        page_count?: number;
+      }>;
+    }>("/api/v1/cloud-sources/import/status", { document_ids: documentIds });
+  }
+
+  retryCloudImport(documentIds: string[]) {
+    return this.post<{ results: Array<{ document_id: string; status: string; error?: string }> }>(
+      "/api/v1/cloud-sources/import/retry",
+      { document_ids: documentIds },
+    );
+  }
+
+  connectOneDrive() {
+    return this.get<{ auth_url: string }>("/api/v1/onedrive/connect");
+  }
+
+  disconnectOneDrive() {
+    return this.delete<{ connected: boolean }>("/api/v1/onedrive/disconnect");
+  }
+
+  listCloudConnections() {
+    return this.get<{
+      onedrive: Array<{
+        id: string;
+        name: string;
+        access_mode: string;
+        sync_status: string;
+        last_error: string | null;
+        last_synced_at: string | null;
+        folder_url: string | null;
+        document_count: number;
+      }>;
+    }>("/api/v1/cloud-sources/connections");
+  }
+
+  removeOneDriveConnection(id: string) {
+    return this.delete<{ removed: boolean }>(
+      `/api/v1/cloud-sources/onedrive/connections/${id}`,
+    );
   }
 
   /** @deprecated Prefer Authorization header fetches; kept for legacy callers. */

@@ -349,7 +349,7 @@ export default function DocumentSidebar({
             await api.postForm("/api/v1/documents/upload", formData);
             setUploadProgress(((i + 1) / acceptedFiles.length) * 100);
             toast.success(
-              `📤 '${file.name}' uploaded successfully! Ingestion started.`,
+              `📤 '${file.name}' uploaded. Security scan in progress.`,
             );
           }
           await onDocumentsChange();
@@ -415,11 +415,20 @@ export default function DocumentSidebar({
       const data = await api.get<{ auth_url: string }>(
         "/api/v1/auth/google-drive/connect",
       );
-      window.location.assign(data.auth_url);
+      const { openOAuthPopup } = await import("@/lib/oauth-popup");
+      const result = await openOAuthPopup(data.auth_url, "drive");
+      if (!result.success) {
+        throw new Error(result.message || "Sign-in was cancelled or failed");
+      }
+      const status = await api.get<{ connected: boolean }>(
+        "/api/v1/auth/google-drive/status",
+      );
+      setDriveConnected(status.connected);
     } catch (err) {
       setDriveError(
         err instanceof Error ? err.message : "Failed to connect Google Drive",
       );
+    } finally {
       setDriveConnecting(false);
     }
   };
@@ -444,7 +453,20 @@ export default function DocumentSidebar({
     }
   };
 
-  const statusIcon = (status: string) => {
+  const statusIcon = (status: string, securityState?: string | null) => {
+    if (securityState === "REJECTED" || securityState === "MALWARE_DETECTED") {
+      return <AlertCircle className="w-3.5 h-3.5 text-destructive" />;
+    }
+    if (securityState === "SECURITY_REVIEW_REQUIRED" || status === "review") {
+      return <AlertCircle className="w-3.5 h-3.5 text-yellow-400" />;
+    }
+    if (
+      securityState &&
+      !["INGESTED", "APPROVED", "INGESTION_PENDING"].includes(securityState) &&
+      status !== "ready"
+    ) {
+      return <Loader2 className="w-3.5 h-3.5 text-primary animate-spin" />;
+    }
     switch (status) {
       case "ready":
         return <FileCheck className="w-3.5 h-3.5 text-emerald-400" />;
@@ -637,7 +659,7 @@ export default function DocumentSidebar({
                           style={isSelected ? { opacity: 1 } : undefined}
                         />
 
-                        <span className="shrink-0">{statusIcon(doc.status)}</span>
+                        <span className="shrink-0">{statusIcon(doc.status, doc.security_state)}</span>
                         <div className="flex-1 min-w-0">
                           <p
                             className="text-[13px] font-medium truncate leading-tight"
@@ -653,6 +675,15 @@ export default function DocumentSidebar({
                               title={doc.summary}
                             >
                               {doc.summary}
+                            </p>
+                          ) : null}
+
+                          {doc.status !== "ready" && (doc.security_label || doc.security_reason) ? (
+                            <p
+                              className="mt-0.5 text-[10px] leading-snug text-muted-foreground line-clamp-2"
+                              title={doc.security_reason || doc.security_label || ""}
+                            >
+                              {doc.security_reason || doc.security_label}
                             </p>
                           ) : null}
 

@@ -236,6 +236,8 @@ def _run_alembic_migrations() -> None:
         cfg = Config(str(ini_path))
         cfg.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
         cfg.set_main_option("script_location", str(backend_root / "alembic_migrations"))
+        # Keep app Loguru setup; do not let alembic.ini fileConfig take over.
+        cfg.attributes["skip_logging_config"] = True
         command.upgrade(cfg, "head")
         logger.info("Alembic migrations applied (head)")
     except Exception as exc:
@@ -274,6 +276,12 @@ def _migrate_schema():
         ("users", "dropbox_token_expires_at", f"ALTER TABLE users ADD COLUMN dropbox_token_expires_at {timestamp_type}"),
         ("users", "dropbox_account_id", "ALTER TABLE users ADD COLUMN dropbox_account_id VARCHAR(255)"),
         ("users", "dropbox_display_name", "ALTER TABLE users ADD COLUMN dropbox_display_name VARCHAR(255)"),
+        ("users", "onedrive_refresh_token", f"ALTER TABLE users ADD COLUMN onedrive_refresh_token {text_type}"),
+        ("users", "onedrive_access_token", f"ALTER TABLE users ADD COLUMN onedrive_access_token {text_type}"),
+        ("users", "onedrive_token_expires_at", f"ALTER TABLE users ADD COLUMN onedrive_token_expires_at {timestamp_type}"),
+        ("users", "onedrive_account_id", "ALTER TABLE users ADD COLUMN onedrive_account_id VARCHAR(255)"),
+        ("users", "onedrive_display_name", "ALTER TABLE users ADD COLUMN onedrive_display_name VARCHAR(255)"),
+        ("users", "onedrive_email", "ALTER TABLE users ADD COLUMN onedrive_email VARCHAR(255)"),
     ]
     for table, column, ddl in users_migrations:
         if column not in existing_users_columns:
@@ -346,6 +354,11 @@ def _migrate_schema():
         ("documents", "cancel_requested", "ALTER TABLE documents ADD COLUMN cancel_requested BOOLEAN DEFAULT 0 NOT NULL"),
         ("documents", "pause_requested", "ALTER TABLE documents ADD COLUMN pause_requested BOOLEAN DEFAULT 0 NOT NULL"),
         ("documents", "ingest_checkpoint", f"ALTER TABLE documents ADD COLUMN ingest_checkpoint {text_type}"),
+        ("documents", "security_state", "ALTER TABLE documents ADD COLUMN security_state VARCHAR(40)"),
+        ("documents", "security_decision", "ALTER TABLE documents ADD COLUMN security_decision VARCHAR(20)"),
+        ("documents", "security_label", "ALTER TABLE documents ADD COLUMN security_label VARCHAR(80)"),
+        ("documents", "security_reason", "ALTER TABLE documents ADD COLUMN security_reason VARCHAR(300)"),
+        ("documents", "content_sha256", "ALTER TABLE documents ADD COLUMN content_sha256 VARCHAR(64)"),
     ]
     for table, column, ddl in docs_migrations:
         if column not in existing_docs_columns:

@@ -18,8 +18,12 @@ from app.database import Base  # noqa: E402
 import app.models  # noqa: E402,F401 — register models on Base.metadata
 
 config = context.config
-if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+# Skip alembic.ini logging when the app already configured Loguru (startup
+# migrations). CLI `alembic` still gets the ini fileConfig.
+if config.config_file_name is not None and not config.attributes.get(
+    "skip_logging_config"
+):
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 settings = get_settings()

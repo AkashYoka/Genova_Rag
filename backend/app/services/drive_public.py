@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx
 
+from app.services.cloud_http import cloud_http_client
+
 logger = logging.getLogger(__name__)
 
 PDF_MIME_TYPE = "application/pdf"
@@ -71,11 +73,7 @@ _ALT_PDF_RE = re.compile(r'alt="PDF"', re.IGNORECASE)
 
 
 def _client() -> httpx.Client:
-    return httpx.Client(
-        timeout=60.0,
-        follow_redirects=True,
-        headers={"User-Agent": _USER_AGENT},
-    )
+    return cloud_http_client(timeout=60.0, headers={"User-Agent": _USER_AGENT})
 
 
 def fetch_public_folder_page(folder_id: str) -> str:

@@ -13,6 +13,9 @@ export interface DocInfo {
   keywords?: string[];
   processing_progress?: number | null;
   processing_stage?: string | null;
+  security_state?: string | null;
+  security_label?: string | null;
+  security_reason?: string | null;
 }
 
 export interface RawDocumentResponse {
@@ -31,6 +34,9 @@ export interface RawDocumentResponse {
   keywords?: unknown;
   processing_progress?: unknown;
   processing_stage?: unknown;
+  security_state?: unknown;
+  security_label?: unknown;
+  security_reason?: unknown;
 }
 
 export interface DocumentListApiResponse {
@@ -109,5 +115,11 @@ export function normalizeDocInfo(raw: RawDocumentResponse): DocInfo {
     keywords,
     processing_progress,
     processing_stage,
+    security_state:
+      typeof raw.security_state === "string" ? raw.security_state : null,
+    security_label:
+      typeof raw.security_label === "string" ? raw.security_label : null,
+    security_reason:
+      typeof raw.security_reason === "string" ? raw.security_reason : null,
   };
 }

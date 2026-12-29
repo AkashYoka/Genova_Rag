@@ -156,6 +156,9 @@ type Props = {
   processingStage?: string | null;
   processingProgress?: number | null;
   errorMessage?: string | null;
+  securityLabel?: string | null;
+  securityReason?: string | null;
+  securityState?: string | null;
   className?: string;
   /**
    * Compact table label: percent while indexing, Ready when done.
@@ -169,6 +172,9 @@ export default function ProcessingPipelineStatus({
   processingStage,
   processingProgress,
   errorMessage,
+  securityLabel,
+  securityReason,
+  securityState,
   className,
   compact = false,
 }: Props) {
@@ -200,7 +206,27 @@ export default function ProcessingPipelineStatus({
     return labels[s] || null;
   })();
 
-  const triggerLabel = compact
+  const securityHold =
+    status === "review" ||
+    status === "failed" ||
+    securityState === "SECURITY_REVIEW_REQUIRED" ||
+    securityState === "REJECTED" ||
+    securityState === "MALWARE_DETECTED" ||
+    securityState === "FAILED" ||
+    processingStage === "security_scan" ||
+    processingStage === "security_review" ||
+    processingStage === "rejected";
+
+  const securityDisplay =
+    status !== "ready" && securityLabel && securityHold
+      ? securityReason && (status === "failed" || status === "review")
+        ? securityLabel
+        : securityLabel
+      : null;
+
+  const triggerLabel = securityDisplay
+    ? securityDisplay
+    : compact
     ? status === "ready"
       ? "Ready"
       : status === "failed"

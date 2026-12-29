@@ -283,12 +283,29 @@ async def validate_upload(file: UploadFile):
             Path(temp_path).unlink(missing_ok=True)
             raise ValidationException(f"Invalid file type: {mime}")
 
+        if ext == ".pdf":
+            with open(temp_path, "rb") as handle:
+                prefix = handle.read(1024)
+            if b"%PDF" not in prefix:
+                Path(temp_path).unlink(missing_ok=True)
+                raise ValidationException("Corrupted or invalid file")
+
         # Deep validation: try to parse the file — import parsers lazily
         try:
             if ext == ".pdf":
                 from pypdf import PdfReader
 
-                PdfReader(temp_path)
+                reader = PdfReader(temp_path)
+                if getattr(reader, "is_encrypted", False):
+                    Path(temp_path).unlink(missing_ok=True)
+                    raise ValidationException("Encrypted documents cannot be processed")
+                max_pages = int(getattr(settings, "PDF_SECURITY_MAX_PAGES", 400) or 400)
+                if len(reader.pages) > max_pages:
+                    Path(temp_path).unlink(missing_ok=True)
+                    raise ValidationException("This document exceeds the allowed size or complexity limits.")
+                if len(reader.pages) == 0:
+                    Path(temp_path).unlink(missing_ok=True)
+                    raise ValidationException("Corrupted or invalid file")
             elif ext == ".docx":
                 from docx import Document as DocxDocument
 

@@ -546,12 +546,6 @@ export function DocumentExplorer({
             }
             onCollapseAll={() => setExpandedIds(new Set())}
           />
-          {!selectedSection ? (
-            <div className="pointer-events-none absolute bottom-4 left-4 z-10 max-w-sm rounded-xl border border-[var(--gd-border)] bg-[var(--gd-surface)]/95 px-3 py-2 text-[11px] text-[var(--gd-muted)] shadow-sm backdrop-blur-sm">
-              Expand a section to browse paragraphs and tables in the tree.
-              Click any node for details.
-            </div>
-          ) : null}
         </div>
       ) : (
         <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(300px,440px)_minmax(0,1fr)]">

@@ -55,7 +55,10 @@ class Settings(BaseSettings):
     ALLOWED_HOSTS: str = ""
 
     # ── Logging ──────────────────────────────────────────
+    # LOG_LEVEL: INFO (default) or DEBUG. Empty → INFO.
     LOG_LEVEL: str | None = None
+    # LOG_FORMAT: text (local default) | json (production default). Empty → auto.
+    LOG_FORMAT: str | None = None
     LOG_FILE: str = "./data/logs/app.log"
 
 
@@ -81,6 +84,15 @@ class Settings(BaseSettings):
     DROPBOX_APP_KEY: str = ""
     DROPBOX_APP_SECRET: str = ""
     DROPBOX_REDIRECT_URI: str = "http://127.0.0.1:7860/api/v1/auth/dropbox/callback"
+    # Microsoft OneDrive (Graph delegated OAuth). Secrets stay in backend .env.
+    # Use tenant "common" + Entra signInAudience AzureADandPersonalMicrosoftAccount
+    # for personal + work accounts. Redirect URI must match Entra exactly.
+    MICROSOFT_CLIENT_ID: str = ""
+    MICROSOFT_CLIENT_SECRET: str = ""
+    MICROSOFT_TENANT_ID: str = "common"
+    MICROSOFT_REDIRECT_URI: str = (
+        "http://127.0.0.1:7860/api/v1/auth/onedrive/callback"
+    )
     # Preconfigured shared folder shown in Settings → Integrations for testing.
     DROPBOX_TEST_SHARED_LINK: str = (
         "https://www.dropbox.com/scl/fo/bc9imczz3bxl5ya8l7cil/"
@@ -153,6 +165,26 @@ class Settings(BaseSettings):
         ".md": ["text/markdown"],
 
     }
+
+    # ── PDF / document security gate ─────────────────────
+    PDF_SECURITY_ENABLED: bool = True
+    PDF_SECURITY_MAX_PAGES: int = 400
+    PDF_SECURITY_MAX_OBJECTS: int = 20000
+    PDF_SECURITY_MAX_DECOMPRESSED_MB: int = 200
+    PDF_SECURITY_SCAN_TIMEOUT_SECONDS: int = 30
+    PDF_SECURITY_INSPECT_TIMEOUT_SECONDS: int = 20
+    PDF_SECURITY_QUARANTINE_DIR: str = "./data/quarantine"
+    PDF_SECURITY_QUARANTINE_BUCKET: str = ""
+    PDF_SECURITY_QUARANTINE_RETENTION_DAYS: int = 30
+    # When true, a missing ClamAV daemon fails closed and the document is not approved.
+    # Development defaults to false and still runs the local signature scan.
+    PDF_SECURITY_REQUIRE_CLAMAV: bool = False
+    CLAMAV_HOST: str = ""
+    CLAMAV_PORT: int = 3310
+    GUARDDUTY_MALWARE_ENABLED: bool = False
+    GUARDDUTY_WEBHOOK_SECRET: str = ""
+    PDF_SECURITY_QUARANTINE_PREFIX: str = "quarantine"
+    PDF_SECURITY_APPROVED_PREFIX: str = "approved"
 
     # ── AWS S3 (per-user documents + sticky notes) ──────
     # Layout: s3://<bucket>/{user_id}/pdfs/<file>

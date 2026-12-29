@@ -140,7 +140,7 @@ Redis/Celery are optional. LLM defaults to **Ollama**; HuggingFace Inference and
 - Document upload, trash/restore, progress polling, PDF serve
 - Streaming chat with sessions, citations, quiz state, export (MD / TXT / PDF)
 - CKEditor sticky notes (S3-backed when configured; document association)
-- Google Drive PDF sync (OAuth + manual / scheduled sync)
+- Google Drive, Dropbox, and OneDrive PDF import (OAuth account browse, public folder links, selected-file ingestion)
 - Admin + usage surfaces; Prometheus `/metrics` + deep health checks
 
 ---
@@ -230,6 +230,18 @@ $env:NEXT_PUBLIC_API_URL = "http://localhost:7860"
 ```
 
 Copy [`.env.example`](.env.example) only if you want file-based config. **Do not commit secrets.**
+
+### Microsoft OneDrive
+
+Register an app in Microsoft Entra ID (Azure App Registration):
+
+1. Create a registration that supports personal Microsoft accounts and work/school accounts if both should connect. Use tenant `common`, or set `MICROSOFT_TENANT_ID` to a single tenant.
+2. Add a Web redirect URI that exactly matches `MICROSOFT_REDIRECT_URI` (default `http://127.0.0.1:7860/api/v1/auth/onedrive/callback`).
+3. Create a client secret and set `MICROSOFT_CLIENT_ID` and `MICROSOFT_CLIENT_SECRET` in `backend/.env`.
+4. Grant delegated Microsoft Graph permissions only: `offline_access`, `User.Read`, and `Files.Read`. Admin consent is not required for these delegated scopes in a typical tenant, but a tenant policy can still require it.
+5. Restart the API. Settings → Integrations then enables Connect for Microsoft OneDrive.
+
+Tokens are stored encrypted on the server. The browser never receives the client secret, access token, or refresh token.
 
 ### Docker (optional)
 

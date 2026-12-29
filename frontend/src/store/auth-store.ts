@@ -151,6 +151,15 @@ export const useAuthStore = create<AuthStore>((set, get) => ({
     const { initialized, token } = get();
     if (initialized) return;
 
+    // OAuth popup bridge — never probe /me or refresh here (shared cookies).
+    if (
+      typeof window !== "undefined" &&
+      window.location.pathname.startsWith("/oauth/")
+    ) {
+      set({ loading: false, initialized: true });
+      return;
+    }
+
     const failSafe =
       typeof window !== "undefined"
         ? window.setTimeout(() => {

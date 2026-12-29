@@ -70,6 +70,25 @@ export function GoogleDriveMark({ className = "h-5 w-5" }: { className?: string 
   );
 }
 
+export function OneDriveMark({ className = "h-5 w-5" }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden>
+      <path
+        fill="#0364B8"
+        d="M14.2 8.1A5.2 5.2 0 0 0 4.6 10a4.1 4.1 0 0 0 .4 8.2h9.4a3.8 3.8 0 0 0 .3-7.6 5.1 5.1 0 0 0-.5-2.5z"
+      />
+      <path
+        fill="#0078D4"
+        d="M19.2 10.4a3.7 3.7 0 0 0-3.5-2.6 4.6 4.6 0 0 0-4.3 3.1 3.3 3.3 0 0 0 .4 6.6h7a3.2 3.2 0 0 0 .4-6.4z"
+      />
+      <path
+        fill="#28A8EA"
+        d="M9.4 18.2h9.2a3.4 3.4 0 0 0 .2-6.8 4.8 4.8 0 0 0-9.1-1.3 3.6 3.6 0 0 0-.3 8.1z"
+      />
+    </svg>
+  );
+}
+
 export function DropboxMark({ className = "h-5 w-5" }: { className?: string }) {
   return (
     <svg viewBox="0 0 24 24" className={className} aria-hidden>

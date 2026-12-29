@@ -12,6 +12,7 @@ import {
 } from "react";
 
 import { api } from "@/lib/api";
+import { openOAuthPopup } from "@/lib/oauth-popup";
 
 export type IntegrationProvider = "drive" | "dropbox";
 
@@ -410,8 +411,12 @@ export function IntegrationsProvider({ children }: { children: ReactNode }) {
         ? "/api/v1/auth/google-drive/connect"
         : "/api/v1/dropbox/connect";
     const data = await api.get<{ auth_url: string }>(path);
-    window.location.assign(data.auth_url);
-  }, []);
+    const result = await openOAuthPopup(data.auth_url, provider);
+    if (!result.success) {
+      throw new Error(result.message || "Sign-in was cancelled or failed");
+    }
+    await load(true);
+  }, [load]);
 
   const disconnect = useCallback(
     async (provider: IntegrationProvider) => {

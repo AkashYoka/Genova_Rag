@@ -294,6 +294,28 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
             ctx.page_count = get_page_count(working_path)
             doc.page_count = ctx.page_count
             db.commit()
+            from app.security.document_security import (
+                enforce_document_security,
+                guardduty_allows_ingestion,
+            )
+
+            allowed, secured_path = enforce_document_security(db, doc, working_path)
+            if not allowed:
+                ctx.security_blocked = True
+                return
+            if not guardduty_allows_ingestion(db, doc):
+                doc.status = "processing"
+                doc.processing_stage = "security_scan"
+                doc.security_label = "Security scan in progress"
+                doc.security_state = "SCANNING"
+                db.commit()
+                ctx.security_blocked = True
+                return
+            if secured_path and secured_path != working_path:
+                ctx.filepath = secured_path
+                ctx.page_count = get_page_count(secured_path)
+                doc.page_count = ctx.page_count
+                db.commit()
 
         try:
             pipeline.run_stage(STAGE_MATERIALIZE, _stage_materialize)
@@ -307,6 +329,10 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
             doc.error_message = f"Could not load document bytes for ingestion: {exc}"[:500]
             db.commit()
             logger.error("Materialize failed for %s: %s", document_id, exc)
+            return
+
+        if getattr(ctx, "security_blocked", False):
+            logger.info("Ingest stopped by document security gate for %s", document_id)
             return
 
         ext = ctx.filepath.rsplit(".", 1)[-1].lower()
@@ -784,6 +810,7 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
 
         # Final gate: trash/cancel/pause during the last stage must not flip to ready.
         assert_ingest_allowed(document_id)
+        doc = db.query(Document).filter(Document.id == document_id).first() or doc
         db.refresh(doc)
         if doc.is_deleted or bool(getattr(doc, "cancel_requested", False)):
             raise IngestCancelled("trashed" if doc.is_deleted else "cancel_requested")
@@ -791,6 +818,9 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
             raise IngestPaused("pause_requested")
 
         doc.chunk_count = ctx.document_chunk_count
+        from app.security.document_security import mark_security_ingested
+
+        mark_security_ingested(db, doc)
         doc.status = "ready"
         doc.processing_progress = 100
         doc.processing_stage = STAGE_COMPLETED

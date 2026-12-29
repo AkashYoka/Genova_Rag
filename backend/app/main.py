@@ -32,6 +32,7 @@ from app.routes.profile import router as profile_router
 from app.routes.health import router as health_router
 from app.routes.notes import router as notes_router
 from app.routes.drive import router as drive_router
+from app.routes.cloud_sources import router as cloud_sources_router
 from app.routes.dropbox import (
     auth_callback_router as dropbox_auth_router,
     dropbox_callback,
@@ -51,13 +52,13 @@ async def lifespan(app: FastAPI):
     """Application startup/shutdown lifecycle."""
     # ── Startup ──────────────────────────────────────
     app.state.is_shutting_down = False
-    logger.info(f"Starting {settings.APP_NAME}")
+    logger.info("Starting {}", settings.APP_NAME)
 
     # Validate production settings
     try:
         settings.validate_production()
     except ValueError as e:
-        logger.error("Configuration error: %s", e)
+        logger.error("Configuration error: {}", e)
         raise
 
     # Create tables
@@ -74,15 +75,17 @@ async def lifespan(app: FastAPI):
 
         s3_storage.validate_configuration(probe=False)
     except Exception as e:
-        logger.warning("S3 configuration check failed: %s", e)
+        logger.warning("S3 configuration check failed: {}", e)
+
+    warmed: list[str] = []
 
     # Pre-load embedding model (warm up)
     try:
         from app.rag.embeddings.embeddings import get_embedding_model
         get_embedding_model()
-        logger.info("Embedding model pre-loaded")
+        warmed.append("embeddings")
     except Exception as e:
-        logger.warning(f"Failed to pre-load embedding model: {e}")
+        logger.warning("Failed to pre-load embedding model: {}", e)
 
     # Warm cold-path ask latency (Chroma open, first embed round-trip, Bedrock
     # rerank client). Without this, the first whole-corpus ask can spend
@@ -94,25 +97,25 @@ async def lifespan(app: FastAPI):
         import numpy  # noqa: F401
         from numpy.typing import NDArray  # noqa: F401
 
-        logger.info("NumPy pre-imported for threaded retrieval")
+        warmed.append("numpy")
     except Exception as e:
-        logger.warning("NumPy warm-up failed: %s", e)
+        logger.warning("NumPy warm-up failed: {}", e)
 
     try:
         from app.rag.vectordb.vectorstore import get_chroma_client
 
         get_chroma_client()
-        logger.info("Chroma PersistentClient warmed")
+        warmed.append("chroma")
     except Exception as e:
-        logger.warning("Chroma warm-up failed: %s", e)
+        logger.warning("Chroma warm-up failed: {}", e)
 
     try:
         from app.rag.embeddings.embeddings import embed_query
 
         embed_query("warmup")
-        logger.info("Embedding query path warmed")
+        warmed.append("embed-query")
     except Exception as e:
-        logger.warning("Embedding warm-up failed: %s", e)
+        logger.warning("Embedding warm-up failed: {}", e)
 
     if getattr(settings, "RERANKER_ENABLED", False):
         try:
@@ -121,9 +124,9 @@ async def lifespan(app: FastAPI):
             reranker = get_reranker()
             if reranker is not None:
                 reranker._get_client()
-                logger.info("Bedrock reranker client warmed")
+                warmed.append("reranker")
         except Exception as e:
-            logger.warning("Reranker warm-up failed: %s", e)
+            logger.warning("Reranker warm-up failed: {}", e)
 
     # Prime SQLAlchemy/SQLite so first soft-delete / hydrate query is not cold.
     try:
@@ -136,9 +139,13 @@ async def lifespan(app: FastAPI):
             db.execute(text("SELECT 1"))
         finally:
             db.close()
-        logger.info("Database connection warmed")
+        warmed.append("db")
     except Exception as e:
-        logger.warning("Database warm-up failed: %s", e)
+        logger.warning("Database warm-up failed: {}", e)
+
+    if warmed:
+        logger.info("Warm-up complete ({})", ", ".join(warmed))
+    logger.info("Application ready")
 
     yield
 
@@ -238,7 +245,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.exception("Unhandled exception: %s", exc)
+    logger.exception("Unhandled exception: {}", exc)
     if settings.DEBUG:
         raise
     return JSONResponse(
@@ -271,9 +278,16 @@ app.add_middleware(
         "X-Requested-With",
         "X-CSRF-Token",
     ],
-    expose_headers=["Content-Disposition", "X-Request-ID"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-Request-ID",
+        "X-Cloud-Filename",
+        "X-Cloud-Size",
+        "X-Cloud-Pages",
+        "X-Cloud-Modified",
+    ],
 )
-logger.info(f"CORS origins: {settings.cors_origins}")
+logger.debug("CORS origins: {}", settings.cors_origins)
 
 
 @app.middleware("http")
@@ -305,7 +319,7 @@ _trusted = list(settings.trusted_hosts)
 if "testserver" not in _trusted:
     _trusted.append("testserver")
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=_trusted)
-logger.info("Trusted hosts: %s", _trusted)
+logger.debug("Trusted hosts: {}", _trusted)
 
 # Security Headers Middleware
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):
@@ -368,6 +382,7 @@ app.add_middleware(StructuredLoggingMiddleware)
 # ── Mount API Routes ─────────────────────────────────
 from app.routes.auth import router as auth_router
 from app.routes.documents import router as documents_router
+from app.routes.document_security import router as document_security_router
 from app.routes.document_hierarchy import router as document_hierarchy_router
 from app.routes.chat import router as chat_router
 from app.routes.admin import router as admin_router
@@ -378,6 +393,7 @@ from app.routes.prompts import router as prompts_router
 
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(documents_router, prefix="/api/v1")
+app.include_router(document_security_router, prefix="/api/v1")
 app.include_router(document_hierarchy_router, prefix="/api/v1")
 app.include_router(chat_router, prefix="/api/v1")
 app.include_router(admin_router, prefix="/api/v1")
@@ -387,6 +403,7 @@ app.include_router(workspaces_router, prefix="/api/v1")
 app.include_router(health_router, prefix="/api/v1")
 app.include_router(notes_router, prefix="/api/v1")
 app.include_router(drive_router, prefix="/api/v1")
+app.include_router(cloud_sources_router, prefix="/api/v1")
 app.include_router(dropbox_router, prefix="/api/v1")
 app.include_router(dropbox_auth_router, prefix="/api/v1")
 # DROPBOX_REDIRECT_URI in existing deployments points at /api/dropbox/callback.

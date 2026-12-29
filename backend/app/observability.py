@@ -112,8 +112,8 @@ query_text_var = contextvars.ContextVar("query_text", default="")
 chunks_retrieved_var = contextvars.ContextVar("chunks_retrieved", default=None)
 
 
-# Libraries that spam DEBUG during PDF ingest / HTTP and must never ride our
-# root DEBUG level (one PDF parse can emit hundreds of thousands of lines).
+# Libraries that spam during PDF ingest / HTTP / migrations and must never
+# ride our root DEBUG/INFO level (one PDF parse can emit huge volumes).
 _NOISY_LOGGERS = (
     "botocore",
     "boto3",
@@ -128,6 +128,19 @@ _NOISY_LOGGERS = (
     "openai",
     "chromadb",
     "asyncio",
+    "alembic",
+    "sqlalchemy.engine",
+    "sqlalchemy.pool",
+    "watchfiles",
+    "multipart",
+)
+
+# Human-readable console format for local development.
+_CONSOLE_FORMAT = (
+    "<green>{time:HH:mm:ss}</green> | "
+    "<level>{level:<8}</level> | "
+    "<cyan>{name}</cyan>:<cyan>{function}</cyan> - "
+    "<level>{message}</level>"
 )
 
 
@@ -135,13 +148,13 @@ class InterceptHandler(logging.Handler):
     """Logs from Python standard logging are redirected to Loguru."""
 
     def emit(self, record):
-        # Belt-and-suspenders: drop DEBUG from known chatty libraries even if
-        # their logger level was lowered after setup (or never configured).
         name = record.name or ""
-        if record.levelno < logging.INFO:
-            for prefix in _NOISY_LOGGERS:
-                if name == prefix or name.startswith(prefix + "."):
+        # Drop chatter from known noisy libraries even if their level drifts.
+        for prefix in _NOISY_LOGGERS:
+            if name == prefix or name.startswith(prefix + "."):
+                if record.levelno < logging.WARNING:
                     return
+                break
 
         try:
             level = logger.level(record.levelname).name
@@ -166,26 +179,36 @@ def json_serializer(record):
         "function": record["function"],
         "line": record["line"],
     }
-    
+
     # Inject extra attributes (bound context, patch attributes)
     if record["extra"]:
         for key, val in record["extra"].items():
             if key != "serialized":
                 log_record[key] = val
-            
+
     # Include formatted exception if any
     if record["exception"]:
         exception = record["exception"]
         log_record["exception"] = f"{exception.type.__name__}: {exception.value}"
-        
+
     record["extra"]["serialized"] = json.dumps(log_record)
     return "{extra[serialized]}\n"
 
 
 def _quiet_noisy_loggers(std_logging) -> None:
-    """Keep third-party DEBUG chatter out of our sinks."""
+    """Keep third-party DEBUG/INFO chatter out of our sinks."""
     for noisy in _NOISY_LOGGERS:
         std_logging.getLogger(noisy).setLevel(std_logging.WARNING)
+
+
+def _use_json_console(settings) -> bool:
+    """JSON on stdout in production, or when LOG_FORMAT=json is set."""
+    fmt = (getattr(settings, "LOG_FORMAT", None) or "").strip().lower()
+    if fmt in ("json", "structured"):
+        return True
+    if fmt in ("text", "pretty", "human"):
+        return False
+    return settings.ENVIRONMENT == "production"
 
 
 def setup_logging():
@@ -193,62 +216,66 @@ def setup_logging():
     import logging as std_logging
 
     settings = get_settings()
-    
-    # Determine log level
+
+    # Default INFO everywhere — set LOG_LEVEL=DEBUG when you need verbosity.
     log_level = settings.LOG_LEVEL
     if not log_level:
-        log_level = "DEBUG" if settings.ENVIRONMENT == "development" else "INFO"
+        log_level = "INFO"
     log_level = str(log_level).upper()
     root_level = getattr(std_logging, log_level, std_logging.INFO)
 
     # Never DEBUG-log AWS / PDF / HTTP clients — secrets and token-level spam.
     _quiet_noisy_loggers(std_logging)
-        
+
     # Remove default handlers
     logger.remove()
-    
+
     # Configure global patcher to inject ContextVars into extra
     def patch_record(record):
         req_id = request_id_var.get()
         if req_id:
             record["extra"]["request_id"] = req_id
-            
+
         u_id = user_id_var.get()
         if u_id:
             record["extra"]["user_id"] = u_id
-            
+
         fn = upload_filename_var.get()
         if fn:
             record["extra"]["filename"] = fn
-            
+
         fs = upload_filesize_var.get()
         if fs is not None:
             record["extra"]["file_size"] = fs
-            
+
         q = query_text_var.get()
         if q:
             record["extra"]["query"] = q
-            
+
         chunks = chunks_retrieved_var.get()
         if chunks is not None:
             record["extra"]["chunks_retrieved"] = chunks
-            
+
     logger.configure(patcher=patch_record)
-    
-    # Add stdout handler
+
+    json_console = _use_json_console(settings)
+    console_format = json_serializer if json_console else _CONSOLE_FORMAT
+
+    # Add stdout handler — pretty text locally, JSON in production.
     logger.add(
         sys.stdout,
-        format=json_serializer,
+        format=console_format,
         level=log_level,
+        colorize=not json_console,
         backtrace=True,
         diagnose=False,
         enqueue=False,
         catch=True,
     )
-    
-    # File sink: enqueue serialises writes across threads; on Windows multiple
-    # uvicorn/spawn workers can still race on rotation rename (WinError 32), so
-    # use a per-process file name when more than one process may write.
+
+    # File sink: always JSON for machine parsing. Enqueue serialises writes
+    # across threads; on Windows multiple uvicorn/spawn workers can still race
+    # on rotation rename (WinError 32), so use a per-process file name.
     os.makedirs(os.path.dirname(settings.LOG_FILE) or ".", exist_ok=True)
     log_path = settings.LOG_FILE
     if os.name == "nt":
@@ -270,19 +297,21 @@ def setup_logging():
     if os.name != "nt":
         file_kwargs["compression"] = "zip"
     logger.add(**file_kwargs)
-    
+
     # Intercept standard library logging at the configured app level — never
     # level=0, which pulls every library's DEBUG into Loguru.
     logging.basicConfig(handlers=[InterceptHandler()], level=root_level, force=True)
     _quiet_noisy_loggers(std_logging)
-    
-    # Redirect Uvicorn logs to loguru
-    for name in ("uvicorn", "uvicorn.asgi", "uvicorn.access", "uvicorn.error"):
+
+    # Redirect Uvicorn / watchfiles logs to loguru (no duplicate handlers).
+    for name in ("uvicorn", "uvicorn.asgi", "uvicorn.access", "uvicorn.error", "watchfiles"):
         logging_logger = logging.getLogger(name)
         logging_logger.handlers = [InterceptHandler()]
         logging_logger.propagate = False
-        
-    logger.info(f"Logging initialized with level: {log_level}, log file: {log_path}")
+        if name == "watchfiles":
+            logging_logger.setLevel(std_logging.WARNING)
+
+    logger.info("Logging initialized (level={}, console={}, file={})", log_level, "json" if json_console else "text", log_path)
 
 
 class StructuredLoggingMiddleware(BaseHTTPMiddleware):

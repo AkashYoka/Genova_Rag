@@ -54,7 +54,7 @@ langsmith
 rank-bm25
 
 # Vector store
-chromadb
+chromadb>=1.0.0
 
 # Production
 slowapi

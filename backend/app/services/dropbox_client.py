@@ -23,6 +23,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 
 from app.config import get_settings
+from app.services.cloud_http import cloud_http_client
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -172,11 +173,7 @@ def as_direct_download_url(url: str) -> str:
 
 
 def _client(*, timeout: float = 60.0) -> httpx.Client:
-    return httpx.Client(
-        timeout=timeout,
-        follow_redirects=True,
-        headers={"User-Agent": _USER_AGENT},
-    )
+    return cloud_http_client(timeout=timeout, headers={"User-Agent": _USER_AGENT})
 
 
 # ── OAuth ────────────────────────────────────────────────────────────────────

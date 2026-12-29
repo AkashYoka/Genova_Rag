@@ -66,7 +66,7 @@ COPY backend/__init__.py ./backend/__init__.py
 ENV PYTHONPATH=/app
 
 # Create data directories with proper permissions
-RUN mkdir -p /app/data/uploads /app/data/chroma_db /app/data/graphs && \
+RUN mkdir -p /app/data/uploads /app/data/chroma_db /app/data/graphs /app/data/quarantine && \
     chown -R appuser:appuser /app
 
 # Fail the image build if STE is missing (catch packaging regressions early).

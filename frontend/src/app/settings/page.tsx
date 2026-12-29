@@ -6,7 +6,6 @@ import {
   ArrowLeft,
   Building2,
   Link2,
-  Plug,
   ShieldCheck,
   SlidersHorizontal,
   UserRound,
@@ -18,9 +17,7 @@ import {
   IntegrationsProvider,
   useIntegrations,
 } from "@/components/settings/integrations-context";
-import ConnectedAccounts from "@/components/settings/ConnectedAccounts";
-import DropboxSettings from "@/components/settings/DropboxSettings";
-import GoogleDriveSettings from "@/components/settings/GoogleDriveSettings";
+import CloudDocumentSources from "@/components/settings/CloudDocumentSources";
 import PreferencesSettings from "@/components/settings/PreferencesSettings";
 import ProfileSettings from "@/components/settings/ProfileSettings";
 import SecuritySettings from "@/components/settings/SecuritySettings";
@@ -32,7 +29,6 @@ type SectionId =
   | "preferences"
   | "workspace"
   | "integrations"
-  | "accounts"
   | "security";
 
 type SettingsSection = {
@@ -75,17 +71,8 @@ const SECTIONS: SettingsSection[] = [
     label: "Integrations",
     group: "Connected services",
     icon: Link2,
-    title: "Integrations",
-    description: "Connect Google Drive or Dropbox and import folders.",
-  },
-  {
-    id: "accounts",
-    label: "Connected accounts",
-    group: "Connected services",
-    icon: Plug,
-    title: "Connected accounts",
-    description:
-      "Review the Google Drive and Dropbox accounts linked to Genova.",
+    title: "Document Sources",
+    description: "Import documents from your cloud storage or a shared link into Genova.",
   },
   {
     id: "security",
@@ -251,14 +238,7 @@ function SettingsContent() {
       case "workspace":
         return <WorkspaceSettings />;
       case "integrations":
-        return (
-          <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-            <GoogleDriveSettings />
-            <DropboxSettings />
-          </div>
-        );
-      case "accounts":
-        return <ConnectedAccounts />;
+        return <CloudDocumentSources />;
       case "security":
         return <SecuritySettings />;
       default:
@@ -347,21 +327,23 @@ function SettingsContent() {
             </div>
           </div>
 
-          <div className="mb-7 max-w-[860px]">
-            <p className="text-[11px] font-medium tracking-[0.06em] text-[var(--gd-faint)] uppercase">
-              {active.group}
-            </p>
-            <h1 className="mt-1.5 text-[28px] leading-[1.15] font-semibold tracking-tight text-[var(--gd-text)]">
-              {active.title}
-            </h1>
-            <p className="mt-2 max-w-2xl text-[14px] leading-relaxed text-[var(--gd-muted)]">
-              {active.description}
-            </p>
-          </div>
+          {section !== "integrations" ? (
+            <div className="mb-7 max-w-[860px]">
+              <p className="text-[11px] font-medium tracking-[0.06em] text-[var(--gd-faint)] uppercase">
+                {active.group}
+              </p>
+              <h1 className="mt-1.5 text-[28px] leading-[1.15] font-semibold tracking-tight text-[var(--gd-text)]">
+                {active.title}
+              </h1>
+              <p className="mt-2 max-w-2xl text-[14px] leading-relaxed text-[var(--gd-muted)]">
+                {active.description}
+              </p>
+            </div>
+          ) : null}
 
           <div
             key={section}
-            className="max-w-[860px] duration-200 animate-in fade-in-0 slide-in-from-bottom-1"
+            className={`${section === "integrations" ? "max-w-[1040px]" : "max-w-[860px]"} duration-200 animate-in fade-in-0 slide-in-from-bottom-1`}
           >
             {renderSection()}
           </div>

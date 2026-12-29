@@ -5,13 +5,11 @@ import re
 import secrets
 import logging
 import hashlib
-from html import escape
 from typing import Optional, List
 from datetime import datetime, timedelta, timezone
 
 import jwt
 from fastapi import APIRouter, Depends, Query, Request, status, Response, Body
-from fastapi.responses import HTMLResponse
 from fastapi_mail import ConnectionConfig, FastMail, MessageSchema, MessageType
 from google_auth_oauthlib.flow import Flow
 from langsmith import expect
@@ -20,6 +18,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import select
 from app.config import get_settings
 from app.database import get_db
+from app.services.oauth_popup import oauth_popup_done_redirect
 from app.exceptions import (
     AppException,
     ConflictException,
@@ -857,26 +856,13 @@ def _google_drive_flow(state: str | None = None) -> Flow:
     )
 
 
-def _google_drive_callback_page(title: str, message: str, success: bool) -> HTMLResponse:
-    color = "#16a34a" if success else "#dc2626"
-    safe_title = escape(title)
-    safe_message = escape(message)
-    return HTMLResponse(
-        f"""
-        <!doctype html>
-        <html>
-          <head>
-            <title>{safe_title}</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1" />
-          </head>
-          <body style="font-family: system-ui, sans-serif; margin: 2rem; line-height: 1.5;">
-            <h1 style="color: {color};">{safe_title}</h1>
-            <p>{safe_message}</p>
-            <p>You can close this tab and return to Document AI Analyst.</p>
-          </body>
-        </html>
-        """,
-        status_code=status.HTTP_200_OK if success else status.HTTP_400_BAD_REQUEST,
+def _google_drive_callback_page(title: str, message: str, success: bool):
+    """Finish OAuth in a same-origin frontend bridge so the Settings popup works."""
+    del title  # title kept for call-site compatibility
+    return oauth_popup_done_redirect(
+        provider="drive",
+        success=success,
+        message=message,
     )
 
 

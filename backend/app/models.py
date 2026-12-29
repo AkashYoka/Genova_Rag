@@ -49,6 +49,10 @@ DOCUMENT_SOURCE_UPLOAD = "upload"
 DOCUMENT_SOURCE_DROPBOX = "dropbox"
 DOCUMENT_SOURCE_DROPBOX_LINK = "dropbox_link"
 DROPBOX_SOURCE_TYPES = (DOCUMENT_SOURCE_DROPBOX, DOCUMENT_SOURCE_DROPBOX_LINK)
+DOCUMENT_SOURCE_ONEDRIVE = "onedrive"
+DOCUMENT_SOURCE_ONEDRIVE_LINK = "onedrive_link"
+ONEDRIVE_SOURCE_TYPES = (DOCUMENT_SOURCE_ONEDRIVE, DOCUMENT_SOURCE_ONEDRIVE_LINK)
+DOCUMENT_SOURCE_DRIVE = "drive"
 
 LIFECYCLE_ACTIVE = "ACTIVE"
 # User removed the document in Genova — autosync must never restore it.
@@ -148,6 +152,13 @@ class User(Base):
     dropbox_token_expires_at = Column(Timestamp, nullable=True)
     dropbox_account_id = Column(String(255), nullable=True, index=True)
     dropbox_display_name = Column(String(255), nullable=True)
+    # Microsoft OneDrive OAuth (encrypted at rest, never sent to the frontend).
+    onedrive_refresh_token = Column(EncryptedString, nullable=True)
+    onedrive_access_token = Column(EncryptedString, nullable=True)
+    onedrive_token_expires_at = Column(Timestamp, nullable=True)
+    onedrive_account_id = Column(String(255), nullable=True, index=True)
+    onedrive_display_name = Column(String(255), nullable=True)
+    onedrive_email = Column(String(255), nullable=True)
 
     role = Column(
         SQLAlchemyEnum(UserRole),
@@ -197,6 +208,11 @@ class User(Base):
     )
     dropbox_connections = relationship(
         "DropboxConnection",
+        back_populates="user",
+        cascade="all, delete-orphan",
+    )
+    onedrive_connections = relationship(
+        "OneDriveConnection",
         back_populates="user",
         cascade="all, delete-orphan",
     )
@@ -454,6 +470,12 @@ class Document(Base):
     index_version = Column(String(32), nullable=True)
     # JSON validation/coverage report for the last successful indexing run.
     chunking_report = Column(LongText, nullable=True)
+    # Document security gate. Null means a legacy document ingested before the gate.
+    security_state = Column(String(40), nullable=True, index=True)
+    security_decision = Column(String(20), nullable=True)
+    security_label = Column(String(80), nullable=True)
+    security_reason = Column(String(300), nullable=True)
+    content_sha256 = Column(String(64), nullable=True, index=True)
 
     # Relationships
     owner = relationship("User", back_populates="documents")
@@ -470,6 +492,57 @@ class Document(Base):
 # Sections and chunks are persisted in the relational database so the frontend
 # can render an expandable document tree without scanning Chroma metadata.
 # Chroma/BM25 remain the retrieval stores; these rows are the navigation index.
+
+
+class DocumentSecurity(Base):
+    """Per-document security assessment. Individual results are stored separately."""
+
+    __tablename__ = "document_security"
+
+    id = Column(GUID, primary_key=True, default=generate_uuid)
+    document_id = Column(GUID, ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    user_id = Column(GUID, ForeignKey("users.id"), nullable=False, index=True)
+    original_name = Column(String(255), nullable=True)
+    sha256 = Column(String(64), nullable=True, index=True)
+    storage_location = Column(String(512), nullable=True)
+    file_size = Column(Integer, default=0)
+    page_count = Column(Integer, default=0)
+    malware_status = Column(String(32), nullable=True)
+    pdf_inspection_status = Column(String(32), nullable=True)
+    pdf_findings = Column(LongText, nullable=True)
+    cdr_status = Column(String(32), nullable=True)
+    prompt_injection_status = Column(String(32), nullable=True)
+    prompt_injection_risk = Column(String(16), nullable=True)
+    prompt_injection_evidence = Column(LongText, nullable=True)
+    file_security = Column(String(20), nullable=True)
+    content_security = Column(String(20), nullable=True)
+    decision = Column(String(20), nullable=True)
+    reasons = Column(LongText, nullable=True)
+    rejection_reason = Column(String(300), nullable=True)
+    scanner_version = Column(String(80), nullable=True)
+    signature_version = Column(String(80), nullable=True)
+    state = Column(String(40), nullable=False, default="UPLOADED", index=True)
+    review_approved = Column(Boolean, default=False, nullable=False)
+    guardduty_status = Column(String(40), nullable=True)
+    guardduty_detail = Column(String(300), nullable=True)
+    approved_at = Column(Timestamp, nullable=True)
+    ingested_at = Column(Timestamp, nullable=True)
+    created_at = Column(Timestamp, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(Timestamp, default=lambda: datetime.now(timezone.utc))
+
+
+class DocumentSecurityEvent(Base):
+    """Audit trail for security state changes. Does not store document text."""
+
+    __tablename__ = "document_security_events"
+
+    id = Column(GUID, primary_key=True, default=generate_uuid)
+    document_id = Column(GUID, nullable=False, index=True)
+    user_id = Column(GUID, nullable=False, index=True)
+    from_state = Column(String(40), nullable=True)
+    to_state = Column(String(40), nullable=False)
+    detail = Column(String(500), nullable=True)
+    created_at = Column(Timestamp, default=lambda: datetime.now(timezone.utc))
 
 
 class DocumentSection(Base):
@@ -842,6 +915,37 @@ class DropboxConnection(Base):
     updated_at = Column(Timestamp, default=lambda: datetime.now(timezone.utc))
 
     user = relationship("User", back_populates="dropbox_connections")
+
+
+class OneDriveConnection(Base):
+    """A OneDrive folder (OAuth) or public share attached for PDF import."""
+
+    __tablename__ = "onedrive_connections"
+    __table_args__ = (
+        UniqueConstraint(
+            "user_id",
+            "connection_kind",
+            "remote_folder_id",
+            name="uq_onedrive_connection_user_folder",
+        ),
+    )
+
+    id = Column(GUID, primary_key=True, default=uuid.uuid4)
+    user_id = Column(GUID, ForeignKey("users.id"), nullable=False, index=True)
+    connection_kind = Column(String(20), default="oauth", nullable=False)
+    remote_folder_id = Column(String(255), nullable=False, index=True)
+    folder_path = Column(String(1024), nullable=True)
+    shared_link = Column(String(2048), nullable=True)
+    folder_name = Column(String(255), nullable=True)
+    folder_url = Column(String(2048), nullable=True)
+    enabled = Column(Boolean, default=True, nullable=False)
+    sync_status = Column(String(20), default="idle", nullable=False)
+    last_error = Column(LongText, nullable=True)
+    last_synced_at = Column(Timestamp, nullable=True)
+    created_at = Column(Timestamp, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(Timestamp, default=lambda: datetime.now(timezone.utc))
+
+    user = relationship("User", back_populates="onedrive_connections")
 
 
 class DropboxDocumentTombstone(Base):

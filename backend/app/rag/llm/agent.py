@@ -1690,6 +1690,9 @@ def _generate_answer_direct(
     if not answer:
         answer = MALFORMED_OUTPUT_MESSAGE
     answer = _reconcile_answer_with_verified_cell(answer, sources)
+    from app.security.document_security import validate_generated_output
+
+    answer = validate_generated_output(answer)
     usage = getattr(client, "last_usage", None)
     try:
         from app.services.ai_tracing import record_llm_call
@@ -2215,6 +2218,9 @@ def generate_answer(
         except OutputParserError as e:
             logger.warning(f"Rejected malformed LLM output: {e}")
             answer = MALFORMED_OUTPUT_MESSAGE
+        from app.security.document_security import validate_generated_output
+
+        answer = validate_generated_output(answer)
 
         # Retrieve sources from the PDF tool if it was used
         sources = [
@@ -2404,6 +2410,9 @@ def generate_answer_stream(
                 except OutputParserError as e:
                     logger.warning(f"Rejected malformed streamed LLM output: {e}")
                     clean_answer = MALFORMED_OUTPUT_MESSAGE
+                from app.security.document_security import validate_generated_output
+
+                clean_answer = validate_generated_output(clean_answer)
                 yield f"data: {json.dumps({'type': 'token', 'data': clean_answer})}\n\n"
 
     except Exception as e:

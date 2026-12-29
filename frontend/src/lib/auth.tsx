@@ -3,6 +3,11 @@
 import React, { useEffect } from "react";
 import { useAuthStore } from "@/store/auth-store";
 
+function isOAuthBridgePath(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.location.pathname.startsWith("/oauth/");
+}
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const initializeAuth = useAuthStore((state) => state.initializeAuth);
   const syncTokensRefreshed = useAuthStore((state) => state.syncTokensRefreshed);
@@ -10,10 +15,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const syncFromStorage = useAuthStore((state) => state.syncFromStorage);
 
   useEffect(() => {
+    // OAuth popup bridge pages must not touch the shared cookie session.
+    // initializeAuth → /me 401 → refresh can race the opener and trigger
+    // refresh-token reuse, which bumps token_version and logs the app out.
+    if (isOAuthBridgePath()) return;
     void initializeAuth();
   }, [initializeAuth]);
 
   useEffect(() => {
+    if (isOAuthBridgePath()) return;
+
     const handleTokensRefreshed = (e: Event) => {
       syncTokensRefreshed((e as CustomEvent).detail);
     };

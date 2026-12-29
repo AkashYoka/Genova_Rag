@@ -373,6 +373,10 @@ class DocumentResponse(BaseModel):
     source_type: str = "upload"
     external_file_id: Optional[str] = None
     lifecycle_status: str = "ACTIVE"
+    security_state: Optional[str] = None
+    security_decision: Optional[str] = None
+    security_label: Optional[str] = None
+    security_reason: Optional[str] = None
     # Intentionally omit s3_key / storage_backend — storage paths are not client data.
 
     @field_validator("id", mode="before")
@@ -458,6 +462,9 @@ class DocumentStatusResponse(BaseModel):
     completed_at: Optional[datetime] = None
     pause_requested: Optional[bool] = None
     cancel_requested: Optional[bool] = None
+    security_state: Optional[str] = None
+    security_label: Optional[str] = None
+    security_reason: Optional[str] = None
 
     class Config:
         from_attributes = True

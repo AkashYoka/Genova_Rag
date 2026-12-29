@@ -41,6 +41,10 @@ class ResolvedPrompts:
     rationale: str = ""
 
     def format_task(self, *, context: str, question: str) -> str:
+        from app.security.document_security import wrap_untrusted_context
+
+        if context and "BEGIN UNTRUSTED DOCUMENT DATA" not in context:
+            context = wrap_untrusted_context(context)
         try:
             return self.task_prompt.format(context=context, question=question)
         except Exception:

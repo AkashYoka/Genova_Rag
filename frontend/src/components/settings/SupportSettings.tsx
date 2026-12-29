@@ -20,7 +20,7 @@ const FAQ = [
   {
     question: "Why does a source show Needs attention?",
     answer:
-      "The last sync failed, usually because the source was disconnected, the link was revoked, or the provider was unreachable. Retry the sync, or reconnect the account under Connected accounts.",
+      "The last sync failed, usually because the source was disconnected, the link was revoked, or the provider was unreachable. Retry the sync, or reconnect the account under Integrations.",
   },
   {
     question: "Does removing a source delete my documents?",

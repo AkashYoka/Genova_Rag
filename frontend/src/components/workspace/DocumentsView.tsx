@@ -884,6 +884,9 @@ export default function DocumentsView({
                             processingStage={doc.processing_stage}
                             processingProgress={doc.processing_progress}
                             errorMessage={doc.error_message}
+                            securityLabel={doc.security_label}
+                            securityReason={doc.security_reason}
+                            securityState={doc.security_state}
                           />
                         </td>
                         <td className="cell-num hidden lg:table-cell">
@@ -949,6 +952,9 @@ export default function DocumentsView({
                           processingStage={doc.processing_stage}
                           processingProgress={doc.processing_progress}
                           errorMessage={doc.error_message}
+                          securityLabel={doc.security_label}
+                          securityReason={doc.security_reason}
+                          securityState={doc.security_state}
                           className="mt-0.5 shrink-0"
                         />
                       </div>

@@ -1358,6 +1358,9 @@ def retrieve(
                     del chunk["rerank_score"]
 
         selected = _exclude_soft_deleted_chunks(selected, user_id)
+        from app.security.document_security import exclude_blocked_security_chunks
+
+        selected = exclude_blocked_security_chunks(selected, user_id)
 
         from app.observability import chunks_retrieved_var
 
@@ -1697,6 +1700,9 @@ def retrieve(
     # Soft-delete BEFORE Bedrock so trash docs never consume rerank $ / latency.
     t_soft = time.perf_counter()
     candidates = _exclude_soft_deleted_chunks(candidates, user_id)
+    from app.security.document_security import exclude_blocked_security_chunks
+
+    candidates = exclude_blocked_security_chunks(candidates, user_id)
     timings["stages_ms"]["soft_delete_filter_ms"] = _ms_since(t_soft)
 
     # ── Stage 2: Cross-encoder reranking ─────────────────────────────────────
@@ -1850,6 +1856,9 @@ def retrieve(
     # Soft-delete already applied pre-rerank; re-check final set cheaply.
     t_soft2 = time.perf_counter()
     top_chunks = _exclude_soft_deleted_chunks(top_chunks, user_id)
+    from app.security.document_security import exclude_blocked_security_chunks
+
+    top_chunks = exclude_blocked_security_chunks(top_chunks, user_id)
     timings["stages_ms"]["soft_delete_filter_ms"] = float(
         timings["stages_ms"].get("soft_delete_filter_ms", 0.0)
     ) + _ms_since(t_soft2)

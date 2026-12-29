@@ -1,27 +1,19 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import {
-  ChevronDown,
   ExternalLink,
   FolderOpen,
   Loader2,
   RefreshCw,
-  Search,
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
-  ConfirmDialog,
-  SettingsCard,
-  SettingsEmpty,
-  SettingsInlineError,
-  SettingsSkeleton,
   StatusPill,
   formatRelativeTime,
-  settingsInputClass,
   type StatusTone,
 } from "@/components/settings/settings-ui";
 import {
@@ -171,190 +163,5 @@ export function SourceRow({
         ) : null}
       </div>
     </li>
-  );
-}
-
-export default function ConnectedSources() {
-  const { sources, loading, errors, refresh, refreshing } = useIntegrations();
-  const [query, setQuery] = useState("");
-  const [removeTarget, setRemoveTarget] = useState<UnifiedSource | null>(null);
-  const [removing, setRemoving] = useState(false);
-  // `true` means the group panel is open (expanded).
-  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({
-    drive: true,
-    dropbox: true,
-  });
-  const { removeSource } = useIntegrations();
-
-  const filtered = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) return sources;
-    return sources.filter(
-      (source) =>
-        source.name.toLowerCase().includes(needle) ||
-        source.provider.includes(needle),
-    );
-  }, [sources, query]);
-
-  const groups = useMemo(
-    () => [
-      {
-        id: "drive",
-        label: "Google Drive",
-        items: filtered.filter((source) => source.provider === "drive"),
-      },
-      {
-        id: "dropbox",
-        label: "Dropbox",
-        items: filtered.filter((source) => source.provider === "dropbox"),
-      },
-    ],
-    [filtered],
-  );
-
-  const handleRemove = async () => {
-    if (!removeTarget) return;
-    setRemoving(true);
-    try {
-      await removeSource(removeTarget);
-      toast.success("Source removed");
-      setRemoveTarget(null);
-    } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : "Could not remove source",
-      );
-    } finally {
-      setRemoving(false);
-    }
-  };
-
-  return (
-    <SettingsCard
-      title="Connected sources"
-      description="Folders and links feeding documents into Genova. Removing a source stops future syncs; documents already imported stay in your library."
-      action={
-        <Button
-          variant="outline"
-          size="sm"
-          disabled={refreshing}
-          onClick={() => void refresh()}
-        >
-          {refreshing ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <RefreshCw className="h-3.5 w-3.5" />
-          )}
-          Refresh
-        </Button>
-      }
-    >
-      {loading ? (
-        <SettingsSkeleton rows={3} />
-      ) : errors.drive || errors.dropbox ? (
-        <SettingsInlineError>
-          {errors.drive ?? errors.dropbox}
-        </SettingsInlineError>
-      ) : sources.length === 0 ? (
-        <SettingsEmpty
-          icon={<FolderOpen className="h-4 w-4" />}
-          title="No sources connected yet"
-          description="Connect a Google Drive or Dropbox account, or import a public link to start syncing documents."
-        />
-      ) : (
-        <div className="space-y-4">
-          <div className="relative">
-            <Search
-              className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--gd-faint)]"
-              aria-hidden
-            />
-            <input
-              type="search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search sources"
-              aria-label="Search connected sources"
-              className={`${settingsInputClass} pl-9`}
-            />
-          </div>
-
-          {filtered.length === 0 ? (
-            <p className="rounded-lg border border-dashed border-[var(--gd-border)] px-4 py-6 text-center text-[12px] text-[var(--gd-muted)]">
-              No sources match “{query}”.
-            </p>
-          ) : (
-            groups
-              .filter((group) => group.items.length > 0)
-              .map((group) => {
-                const open = openGroups[group.id] ?? true;
-                return (
-                  <div
-                    key={group.id}
-                    className="overflow-hidden rounded-lg border border-[var(--gd-border)]"
-                  >
-                    <button
-                      type="button"
-                      className="flex w-full items-center justify-between gap-2 bg-[var(--gd-ground)] px-4 py-2.5 text-left"
-                      aria-expanded={open}
-                      onClick={() =>
-                        setOpenGroups((previous) => ({
-                          ...previous,
-                          [group.id]: !open,
-                        }))
-                      }
-                    >
-                      <span className="flex items-center gap-2 text-[12px] font-medium text-[var(--gd-text)]">
-                        {group.id === "drive" ? (
-                          <GoogleDriveMark className="h-3.5 w-3.5" />
-                        ) : (
-                          <DropboxMark className="h-3.5 w-3.5" />
-                        )}
-                        {group.label}
-                        <span className="rounded-full bg-[var(--gd-raised)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--gd-muted)]">
-                          {group.items.length}
-                        </span>
-                      </span>
-                      <ChevronDown
-                        className={`h-3.5 w-3.5 text-[var(--gd-muted)] transition-transform ${open ? "rotate-180" : ""}`}
-                      />
-                    </button>
-                    {open ? (
-                      <ul className="divide-y divide-[var(--gd-rule)] bg-[var(--gd-surface)]">
-                        {group.items.map((source) => (
-                          <SourceRow
-                            key={source.key}
-                            source={source}
-                            onRemove={setRemoveTarget}
-                          />
-                        ))}
-                      </ul>
-                    ) : null}
-                  </div>
-                );
-              })
-          )}
-        </div>
-      )}
-
-      <ConfirmDialog
-        open={Boolean(removeTarget)}
-        onOpenChange={(open) => {
-          if (!open) setRemoveTarget(null);
-        }}
-        title="Remove source?"
-        description={
-          <>
-            <span className="font-medium text-[var(--gd-text)]">
-              {removeTarget?.name}
-            </span>{" "}
-            will stop syncing. Documents already imported remain available in
-            your library.
-          </>
-        }
-        confirmLabel="Remove source"
-        destructive
-        loading={removing}
-        onConfirm={handleRemove}
-      />
-    </SettingsCard>
   );
 }

@@ -61,6 +61,16 @@ x-backend-environment: &backend-environment
   PDF_STE_TABLES_ENABLED: ${PDF_STE_TABLES_ENABLED:-true}
   PDF_STE_BEDROCK_ENABLED: ${PDF_STE_BEDROCK_ENABLED:-true}
   PDF_STE_SKIP_DETECT_WHEN_STE: ${PDF_STE_SKIP_DETECT_WHEN_STE:-true}
+  PDF_SECURITY_ENABLED: ${PDF_SECURITY_ENABLED:-true}
+  PDF_SECURITY_REQUIRE_CLAMAV: ${PDF_SECURITY_REQUIRE_CLAMAV:-true}
+  CLAMAV_HOST: ${CLAMAV_HOST:-clamav}
+  CLAMAV_PORT: ${CLAMAV_PORT:-3310}
+  PDF_SECURITY_QUARANTINE_DIR: /app/data/quarantine
+  PDF_SECURITY_MAX_PAGES: ${PDF_SECURITY_MAX_PAGES:-400}
+  PDF_SECURITY_SCAN_TIMEOUT_SECONDS: ${PDF_SECURITY_SCAN_TIMEOUT_SECONDS:-30}
+  GUARDDUTY_MALWARE_ENABLED: ${GUARDDUTY_MALWARE_ENABLED:-false}
+  GUARDDUTY_WEBHOOK_SECRET: ${GUARDDUTY_WEBHOOK_SECRET:-}
+  PDF_SECURITY_QUARANTINE_BUCKET: ${PDF_SECURITY_QUARANTINE_BUCKET:-}
 
 services:
   redis:
@@ -102,6 +112,23 @@ services:
       retries: 5
       start_period: 5s
 
+  clamav:
+    image: clamav/clamav:1.4
+    container_name: pdf_rag_clamav
+    restart: unless-stopped
+    logging: *default-logging
+    user: "1000:1000"
+    mem_limit: 2g
+    cpus: 1.0
+    networks:
+      - default
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 12
+      start_period: 180s
+
   app:
     build: .
     image: genova_rag-app:latest
@@ -117,6 +144,8 @@ services:
       <<: *backend-environment
     depends_on:
       redis:
+        condition: service_healthy
+      clamav:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-f", "http://127.0.0.1:7860/api/health"]
@@ -138,6 +167,8 @@ services:
       <<: *backend-environment
     depends_on:
       redis:
+        condition: service_healthy
+      clamav:
         condition: service_healthy
       app:
         condition: service_healthy

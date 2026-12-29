@@ -4,12 +4,10 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from html import escape
 from typing import Optional
 
 import jwt
 from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
-from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user
@@ -36,6 +34,7 @@ from app.schemas import (
 )
 from app.services import dropbox_client as dbx
 from app.services import dropbox_sync
+from app.services.oauth_popup import oauth_popup_done_redirect
 from app.services.dropbox_client import (
     DropboxAuthError,
     DropboxError,
@@ -82,26 +81,13 @@ def _decode_state(state_token: str) -> Optional[str]:
     return payload.get("sub")
 
 
-def _callback_page(title: str, message: str, success: bool) -> HTMLResponse:
-    color = "#16a34a" if success else "#dc2626"
-    safe_title = escape(title)
-    safe_message = escape(message)
-    return HTMLResponse(
-        f"""
-        <!doctype html>
-        <html>
-          <head>
-            <title>{safe_title}</title>
-            <meta name="viewport" content="width=device-width, initial-scale=1" />
-          </head>
-          <body style="font-family: system-ui, sans-serif; margin: 2rem; line-height: 1.5;">
-            <h1 style="color: {color};">{safe_title}</h1>
-            <p>{safe_message}</p>
-            <p>You can close this tab and return to Genova.</p>
-          </body>
-        </html>
-        """,
-        status_code=status.HTTP_200_OK if success else status.HTTP_400_BAD_REQUEST,
+def _callback_page(title: str, message: str, success: bool):
+    """Finish OAuth in a same-origin frontend bridge so the Settings popup works."""
+    del title  # title kept for call-site compatibility
+    return oauth_popup_done_redirect(
+        provider="dropbox",
+        success=success,
+        message=message,
     )
 
 
