@@ -76,7 +76,31 @@ class BedrockEmbeddings:
         return self._client
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
-        return [self._embed_one(text) for text in texts]
+        items = list(texts or [])
+        if not items:
+            return []
+        if len(items) == 1:
+            return [self._embed_one(items[0])]
+
+        workers = 8
+        try:
+            from app.config import get_settings
+
+            workers = int(
+                getattr(get_settings(), "INGEST_EMBED_MAX_WORKERS", 8) or 8
+            )
+        except Exception:
+            workers = 8
+        workers = max(1, min(int(workers), len(items), 16))
+        if workers <= 1:
+            return [self._embed_one(text) for text in items]
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        # boto3 clients are safe for concurrent invoke_model calls. Preserve
+        # input order so chunk ids stay aligned with vectors.
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            return list(pool.map(self._embed_one, items))
 
     def embed_query(self, text: str) -> List[float]:
         return self._embed_one(text)

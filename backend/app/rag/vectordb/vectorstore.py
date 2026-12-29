@@ -547,7 +547,7 @@ def store_chunks(
     except Exception as e:
         logger.warning(f"Could not generate image captions: {e}")
 
-    from app.rag.embeddings.embeddings import get_embedding_model
+    from app.rag.embeddings.embeddings import embed_texts, get_embedding_model
 
     embedding_model = get_embedding_model()
     collection_name = get_collection_name(user_id)
@@ -583,7 +583,8 @@ def store_chunks(
         batch_ids = ids[i : i + batch_size]
         batch_metadatas = metadatas[i : i + batch_size]
 
-        embeddings = embedding_model.embed_documents(batch_texts)
+        # Content-hash + model cache avoids regenerating unchanged chunks.
+        embeddings = embed_texts(batch_texts)
 
         if not wiped:
             delete_document_chunks(document_id, user_id)

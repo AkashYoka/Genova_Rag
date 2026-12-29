@@ -2,7 +2,7 @@ import logging
 from app.config import get_settings
 import os
 
-from app.rag.llm.agent import get_llm_client
+from app.rag.llm.agent import get_llm_client, llm_model_for_provider
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -62,7 +62,7 @@ def generate_document_summary(
 
         response = llm.chat_completion(
             messages=[{"role": "user", "content": prompt}],
-            model=settings.LLM_MODEL,
+            model=llm_model_for_provider(),
             max_tokens=settings.SUMMARY_MAX_TOKENS,
             temperature=settings.LLM_TEMPERATURE,
         )

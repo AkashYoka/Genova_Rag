@@ -150,6 +150,8 @@ class Settings(BaseSettings):
     # Max documents concurrently ``processing`` per user (others stay queued).
     INGEST_MAX_ACTIVE_PER_USER: int = 2
     INGEST_EMBED_BATCH_SIZE: int = 50
+    # Bounded Titan/Ollama embed concurrency during indexing. 1 = serial.
+    INGEST_EMBED_MAX_WORKERS: int = 8
 
     # ── File Upload ──────────────────────────────────────
     UPLOAD_DIR: str = "./data/uploads"

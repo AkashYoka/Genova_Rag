@@ -28,6 +28,33 @@ def test_bedrock_embeddings_invoke_model():
     assert docs == [fake_vector]
     assert query == fake_vector
     assert client.invoke_model.call_count == 2
+
+
+def test_bedrock_embed_documents_preserves_order_with_concurrency():
+    client = MagicMock()
+
+    def _invoke(**kwargs):
+        import json
+
+        payload = json.loads(kwargs["body"])
+        text = payload["inputText"]
+        body = MagicMock()
+        # Encode first character code so order is observable.
+        body.read.return_value = (
+            '{"embedding": [%s, 0.0]}' % float(ord(text[0]))
+        ).encode("utf-8")
+        return {"body": body}
+
+    client.invoke_model.side_effect = _invoke
+    emb = BedrockEmbeddings(
+        model_id="amazon.titan-embed-text-v2:0",
+        region="us-east-1",
+        dimensions=2,
+        client=client,
+    )
+    vectors = emb.embed_documents(["alpha", "beta", "gamma", "delta"])
+    assert [v[0] for v in vectors] == [float(ord(c)) for c in "abgd"]
+    assert client.invoke_model.call_count == 4
     kwargs = client.invoke_model.call_args_list[0].kwargs
     assert kwargs["modelId"] == "amazon.titan-embed-text-v2:0"
 

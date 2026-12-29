@@ -60,8 +60,9 @@ def test_store_chunks_deletes_old_chunks(monkeypatch):
         )
         # 2. It should delete those chunks by ID
         mock_collection.delete.assert_called_once_with(ids=["doc_123_0", "doc_123_1"])
-        # 3. It should add the new chunks to the collection
-        mock_collection.add.assert_called_once()
+        # 3. It should write the new chunks (upsert when available, else add)
+        write_fn = mock_collection.upsert if mock_collection.upsert.called else mock_collection.add
+        write_fn.assert_called_once()
 
     finally:
         # Restore the fake module

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -631,16 +632,50 @@ def parse_pdf(
         i + 1: (float(p.rect.width), float(p.rect.height)) for i, p in enumerate(doc)
     }
 
-    # Unified table stage: STE AnalyzeDocument + DetectDocumentText → one plan.
-    table_plan = run_document_table_extraction(
+    # STE/Detect are I/O bound and open their own work on a separate PDF handle.
+    # Prefetch native page metrics on this handle while tables extract.
+    table_doc = fitz.open(str(path))
+    native_prefetch: Dict[int, Dict[str, Any]] = {}
+    executor = ThreadPoolExecutor(max_workers=1)
+    table_future = executor.submit(
+        run_document_table_extraction,
         str(path),
         page_sizes=page_sizes,
-        doc=doc,
+        doc=table_doc,
         document_id=document_id or "",
         document_name=document_name or path.name,
         settings=settings,
         progress=progress,
     )
+    try:
+        for page_index, page in enumerate(doc):
+            page_number = page_index + 1
+            native_text = page.get_text("text") or ""
+            coverage = _image_coverage(page)
+            classification = classify_page(
+                native_text,
+                page_area=_page_area(page),
+                image_coverage=coverage,
+            )
+            label = classification["label"]
+            strategy = "ocr" if classification["needs_ocr"] else "native"
+            if label == "blank":
+                strategy = "none"
+            hint_tables: List[TableData] = []
+            if strategy != "none":
+                hint_tables = _native_tables(page)
+            native_prefetch[page_number] = {
+                "native_text": native_text,
+                "coverage": coverage,
+                "classification": classification,
+                "label": label,
+                "strategy": strategy,
+                "hint_tables": hint_tables,
+            }
+        table_plan = table_future.result()
+    finally:
+        executor.shutdown(wait=True)
+        table_doc.close()
     engine = table_plan.engine
     engine_info = dict(table_plan.engine_info or {})
     engine_info["table_plan"] = table_plan.to_report()
@@ -669,15 +704,22 @@ def parse_pdf(
         for page_index, page in enumerate(doc):
             page_started = time.perf_counter()
             page_number = page_index + 1
-            native_text = page.get_text("text") or ""
-            coverage = _image_coverage(page)
-            classification = classify_page(
+            cached_native = native_prefetch.get(page_number) or {}
+            native_text = cached_native.get("native_text")
+            if native_text is None:
+                native_text = page.get_text("text") or ""
+            coverage = cached_native.get("coverage")
+            if coverage is None:
+                coverage = _image_coverage(page)
+            classification = cached_native.get("classification") or classify_page(
                 native_text,
                 page_area=_page_area(page),
                 image_coverage=coverage,
             )
-            label = classification["label"]
-            strategy = "ocr" if classification["needs_ocr"] else "native"
+            label = cached_native.get("label") or classification["label"]
+            strategy = cached_native.get("strategy") or (
+                "ocr" if classification["needs_ocr"] else "native"
+            )
             if label == "blank":
                 strategy = "none"
             page_ext = PageExtraction(
@@ -698,14 +740,15 @@ def parse_pdf(
                 page_ext.metrics["table_engine"] = engine
                 if docling_error:
                     page_ext.metrics["docling_error"] = docling_error
-                hint_tables: List[TableData] = []
+                hint_tables = list(cached_native.get("hint_tables") or [])
                 if strategy == "none":
                     page_ext.status = "empty"
                     page_ext.metrics["note"] = "blank page with no text or image"
                 else:
                     # Body text: prefer DetectDocumentText WORDs when Textract
                     # primary is on. Do not silently swap table extractors.
-                    hint_tables = _native_tables(page)
+                    if not hint_tables and "hint_tables" not in cached_native:
+                        hint_tables = _native_tables(page)
                     textract_words = list(
                         textract_words_by_page.get(page_number) or []
                     )

@@ -197,7 +197,6 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
         mark_ingest_aborted,
         mark_ingest_paused,
         mark_stage_completed,
-        persist_checkpoint,
         should_skip_stage,
     )
 
@@ -273,8 +272,11 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                 page_count=ctx.page_count if ctx else None,
                 chunk_count=chunk_count,
             )
-            persist_checkpoint(document_id, checkpoint)
+            # Write on the ingest session and commit immediately. A second
+            # SessionLocal writer raced this open transaction and stalled on
+            # SQLite's busy timeout between long stages.
             doc.ingest_checkpoint = json.dumps(checkpoint, ensure_ascii=False)
+            db.commit()
 
         pipeline = IngestPipeline(ctx, on_progress=_on_progress)
 
@@ -636,7 +638,8 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                 checkpoint["embed_batches_done"] = int(batches_done)
                 checkpoint["embed_batch_size"] = embed_batch_size
                 checkpoint["chunk_count"] = len(list(ctx.store_chunk_list or []))
-                persist_checkpoint(document_id, checkpoint)
+                doc.ingest_checkpoint = json.dumps(checkpoint, ensure_ascii=False)
+                db.commit()
                 # Cooperative pause/cancel between embedding batches.
                 assert_ingest_allowed(document_id)
 
@@ -668,7 +671,8 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
                 chunk_count=len(list(ctx.store_chunk_list or [])),
             )
             checkpoint["embed_batches_done"] = 0
-            persist_checkpoint(document_id, checkpoint)
+            doc.ingest_checkpoint = json.dumps(checkpoint, ensure_ascii=False)
+            db.commit()
 
         hierarchy_chunks = [
             c
