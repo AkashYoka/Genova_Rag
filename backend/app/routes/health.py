@@ -110,9 +110,8 @@ def _check_chromadb() -> Dict[str, Any]:
     """Ping the ChromaDB vector store."""
     start = time.perf_counter()
     try:
-        from app.rag.vectordb.vectorstore import get_chroma_client
-        client = get_chroma_client()
-        client.heartbeat()
+        from app.rag.vectordb.vectorstore import chroma_heartbeat
+        chroma_heartbeat()
         latency_ms = round((time.perf_counter() - start) * 1000, 2)
         return {"status": "up", "latency_ms": latency_ms}
     except Exception as exc:

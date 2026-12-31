@@ -119,11 +119,13 @@ def test_chroma_exclusive_is_reentrant(monkeypatch, tmp_path):
 def test_reset_chroma_client_clears_handle(monkeypatch):
     vs, fake = _import_real_vectorstore()
     try:
-        vs._chroma_client = MagicMock(name="stale")
+        stale = MagicMock(name="stale")
+        vs._chroma_client = stale
         vs._client_opened_generation = 3
         vs.reset_chroma_client(reason="unit-test")
         assert vs._chroma_client is None
         assert vs._client_opened_generation == -1
+        stale.close.assert_called_once()
     finally:
         if fake is not None:
             sys.modules["app.rag.vectordb.vectorstore"] = fake
@@ -204,6 +206,147 @@ def test_query_chunks_soft_fails_on_finding_id(monkeypatch):
 
         assert vs.query_chunks([0.1, 0.2], user_id="u1", top_k=3) == []
         assert any("soft-fail" in r or "attempt" in r for r in resets)
+    finally:
+        if fake is not None:
+            sys.modules["app.rag.vectordb.vectorstore"] = fake
+
+
+def test_disk_io_522_is_retryable_but_not_segment_corruption():
+    vs, fake = _import_real_vectorstore()
+    try:
+        err = Exception(
+            "Database error: error returned from database: (code: 522) disk I/O error"
+        )
+        assert vs._is_chroma_io_error(err)
+        assert vs._is_chroma_transient_error(err)
+        assert vs._is_chroma_stale_handle_error(err)
+        assert not vs._is_chroma_segment_error(err)
+    finally:
+        if fake is not None:
+            sys.modules["app.rag.vectordb.vectorstore"] = fake
+
+
+def test_chroma_retry_recovers_from_sqlite_522(monkeypatch):
+    vs, fake = _import_real_vectorstore()
+    try:
+        resets = []
+        monkeypatch.setattr(
+            vs, "reset_chroma_client", lambda *, reason="": resets.append(reason)
+        )
+        monkeypatch.setattr(vs, "_CHROMA_MAX_ATTEMPTS", 3)
+        monkeypatch.setattr(vs, "_CHROMA_RETRY_BASE_SEC", 0.0)
+        monkeypatch.setattr(vs, "_CHROMA_FINDING_ID_RETRY_BASE_SEC", 0.0)
+        monkeypatch.setattr(vs, "_CHROMA_IO_RETRY_BASE_SEC", 0.0)
+
+        calls = {"n": 0}
+
+        def _fn():
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise Exception(
+                    "Database error: error returned from database: "
+                    "(code: 522) disk I/O error"
+                )
+            return "ok"
+
+        class _NullCtx:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(vs, "_chroma_exclusive", lambda timeout_sec=None: _NullCtx())
+
+        assert vs._chroma_retry("collection.add", _fn) == "ok"
+        assert calls["n"] == 3
+        assert len(resets) == 2
+    finally:
+        if fake is not None:
+            sys.modules["app.rag.vectordb.vectorstore"] = fake
+
+
+def test_chroma_retry_raises_transient_after_exhausted_522(monkeypatch):
+    vs, fake = _import_real_vectorstore()
+    try:
+        monkeypatch.setattr(vs, "reset_chroma_client", lambda *, reason="": None)
+        monkeypatch.setattr(vs, "_CHROMA_MAX_ATTEMPTS", 2)
+        monkeypatch.setattr(vs, "_CHROMA_IO_RETRY_BASE_SEC", 0.0)
+
+        def _fn():
+            raise Exception(
+                "Database error: error returned from database: (code: 522) disk I/O error"
+            )
+
+        class _NullCtx:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *args):
+                return False
+
+        monkeypatch.setattr(vs, "_chroma_exclusive", lambda timeout_sec=None: _NullCtx())
+
+        try:
+            vs._chroma_retry("collection.add", _fn)
+            raise AssertionError("expected TransientChromaError")
+        except vs.TransientChromaError as exc:
+            assert "522" in str(exc)
+    finally:
+        if fake is not None:
+            sys.modules["app.rag.vectordb.vectorstore"] = fake
+
+
+def test_harden_chroma_sqlite_uses_delete_journal_on_network_fs(monkeypatch, tmp_path):
+    vs, fake = _import_real_vectorstore()
+    try:
+        import sqlite3
+
+        db_path = tmp_path / "chroma.sqlite3"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("CREATE TABLE t (id INTEGER)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        monkeypatch.setattr(vs, "persist_dir_uses_network_fs", lambda persist_dir=None: True)
+        vs._harden_chroma_sqlite(str(tmp_path))
+
+        conn = sqlite3.connect(db_path)
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            conn.close()
+        assert str(mode).lower() == "delete"
+    finally:
+        if fake is not None:
+            sys.modules["app.rag.vectordb.vectorstore"] = fake
+
+
+def test_harden_chroma_sqlite_keeps_wal_on_local_disk(monkeypatch, tmp_path):
+    vs, fake = _import_real_vectorstore()
+    try:
+        import sqlite3
+
+        db_path = tmp_path / "chroma.sqlite3"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("CREATE TABLE t (id INTEGER)")
+            conn.commit()
+        finally:
+            conn.close()
+
+        monkeypatch.setattr(vs, "persist_dir_uses_network_fs", lambda persist_dir=None: False)
+        vs._harden_chroma_sqlite(str(tmp_path))
+
+        conn = sqlite3.connect(db_path)
+        try:
+            mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        finally:
+            conn.close()
+        assert str(mode).lower() == "wal"
     finally:
         if fake is not None:
             sys.modules["app.rag.vectordb.vectorstore"] = fake

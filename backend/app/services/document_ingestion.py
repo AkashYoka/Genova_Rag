@@ -874,6 +874,19 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
         logger.error("Ingestion error for %s: %s", document_id, e)
         db.rollback()
         try:
+            from app.rag.vectordb.vectorstore import (
+                TransientChromaError,
+                is_chroma_io_error,
+            )
+
+            if isinstance(e, TransientChromaError) or is_chroma_io_error(e):
+                # Leave status=processing so Celery can retry the SQLite I/O fault.
+                raise TransientChromaError(str(e)) from e
+        except TransientChromaError:
+            raise
+        except Exception:
+            pass
+        try:
             doc = db.query(Document).filter(
                 Document.id == document_id,
                 Document.is_deleted.is_(False),

@@ -458,6 +458,10 @@ class Settings(BaseSettings):
     # ── ChromaDB ─────────────────────────────────────────
     # Separate persist dirs per embedding family so indexes are never mixed.
     CHROMA_PERSIST_DIR: str = "./data/chroma_db_ollama_nomic"
+    # auto | true | false. Auto detects NFS/EFS from the persist-dir mount.
+    # SQLite WAL is unsafe on network filesystems and surfaces as
+    # "disk I/O error (code: 522)" during ingest.
+    CHROMA_SQLITE_NETWORK_FS: str = "auto"
 
     # ── LLM ──────────────────────────────────────────────
     # Localhost default: Ollama qwen2.5. Per-request ChatRequest.llm_provider

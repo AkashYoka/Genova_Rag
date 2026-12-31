@@ -29,10 +29,10 @@ async def test_health_check_db_healthy_chroma_healthy(monkeypatch):
 
 async def test_health_check_db_healthy_chroma_unhealthy(monkeypatch):
     # Case 2: DB healthy, Chroma unhealthy -> status = degraded
-    def mock_get_chroma_client_down():
+    def mock_chroma_heartbeat_down(**kwargs):
         raise Exception("Chroma connection refused")
 
-    monkeypatch.setattr("app.main.get_chroma_client", mock_get_chroma_client_down)
+    monkeypatch.setattr("app.main.chroma_heartbeat", mock_chroma_heartbeat_down)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as ac:
         response = await ac.get("/health")
@@ -70,11 +70,11 @@ async def test_health_check_db_unhealthy_chroma_unhealthy(monkeypatch):
         raise SQLAlchemyError("DB Connection refused")
         yield
 
-    def mock_get_chroma_client_down():
+    def mock_chroma_heartbeat_down(**kwargs):
         raise Exception("Chroma connection refused")
 
     monkeypatch.setattr("app.main.get_db", mock_get_db_down)
-    monkeypatch.setattr("app.main.get_chroma_client", mock_get_chroma_client_down)
+    monkeypatch.setattr("app.main.chroma_heartbeat", mock_chroma_heartbeat_down)
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as ac:
         response = await ac.get("/health")

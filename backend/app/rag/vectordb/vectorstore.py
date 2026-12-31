@@ -22,6 +22,10 @@ from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from app.config import get_settings
 
+
+class TransientChromaError(OSError):
+    """Retryable Chroma/SQLite I/O fault (lock, short read, stale handle)."""
+
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
@@ -66,13 +70,30 @@ _CHROMA_STALE_HANDLE_MARKERS = (
     "disk i/o error",
     "(code: 522)",
 )
-_CHROMA_MAX_ATTEMPTS = 5
+_CHROMA_MAX_ATTEMPTS = 6
 _CHROMA_RETRY_BASE_SEC = 0.05
 _CHROMA_FINDING_ID_RETRY_BASE_SEC = 0.2
+_CHROMA_IO_RETRY_BASE_SEC = 0.4
 # Cap wait when another process holds the Windows msvcrt lock. Ask-time hybrid
 # retrieve already falls back to BM25-only if Chroma raises; a 120s hang made
 # cold whole-corpus asks look like multi-minute freezes (see Xolair dual-trace).
 _CHROMA_LOCK_WAIT_SEC = 15.0
+_NETWORK_FS_TYPES = {
+    "nfs",
+    "nfs4",
+    "efs",
+    "cifs",
+    "smb",
+    "smb2",
+    "smb3",
+    "fuse.efs",
+    "lustre",
+    "gpfs",
+    "ceph",
+    "afs",
+    "ncpfs",
+}
+_network_fs_cache: Dict[str, bool] = {}
 
 # ILLUSTRATIVE ids used only in comments (from a prior UI test session shape;
 # not read from the DB by this documentation).
@@ -99,8 +120,34 @@ def _is_chroma_stale_handle_error(exc: BaseException) -> bool:
     return any(marker in msg for marker in _CHROMA_STALE_HANDLE_MARKERS)
 
 
+def _is_chroma_io_error(exc: BaseException) -> bool:
+    """True for SQLite disk I/O faults such as SQLITE_IOERR_SHORT_READ (522)."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "disk i/o error",
+            "(code: 522)",
+            "sqlite_ioerr",
+            "disk i/o",
+        )
+    )
+
+
+def is_chroma_io_error(exc: BaseException) -> bool:
+    """Public alias used by ingest/Celery retry paths."""
+    return _is_chroma_io_error(exc)
+
+
 def _is_chroma_segment_error(exc: BaseException) -> bool:
-    """True for corrupt/racy local Chroma faults that justify recreate-heal."""
+    """True for corrupt/racy local Chroma faults that justify recreate-heal.
+
+    Disk I/O / SQLite 522 is a storage fault, not collection corruption.
+    Recreating the collection on 522 truncates files under other open
+    handles and makes SHORT_READ more likely.
+    """
+    if _is_chroma_io_error(exc):
+        return False
     msg = str(exc).lower()
     return any(
         marker in msg
@@ -110,8 +157,6 @@ def _is_chroma_segment_error(exc: BaseException) -> bool:
             "error in compaction",
             "failed to apply logs",
             "error reading from metadata segment",
-            "disk i/o error",
-            "(code: 522)",
         )
     )
 
@@ -147,32 +192,148 @@ def bump_chroma_generation(*, reason: str = "") -> int:
         return next_gen
 
 
+def _decode_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _filesystem_type_for_path(path: str) -> str:
+    """Return the Linux mount fstype for ``path``, or '' when unknown."""
+    try:
+        resolved = os.path.realpath(path)
+    except Exception:
+        resolved = os.path.abspath(path)
+    mountinfo = "/proc/self/mountinfo"
+    if not os.path.exists(mountinfo):
+        return ""
+    best_mount = ""
+    best_type = ""
+    try:
+        with open(mountinfo, "r", encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.split()
+                if len(parts) < 10 or "-" not in parts:
+                    continue
+                sep = parts.index("-")
+                if sep + 1 >= len(parts):
+                    continue
+                mount_point = _decode_mount_path(parts[4])
+                fstype = parts[sep + 1].strip().lower()
+                if resolved == mount_point or resolved.startswith(
+                    mount_point.rstrip("/") + "/"
+                ):
+                    if len(mount_point) >= len(best_mount):
+                        best_mount = mount_point
+                        best_type = fstype
+    except Exception as exc:
+        logger.debug("Could not read mountinfo for %s: %s", path, exc)
+        return ""
+    return best_type
+
+
+def persist_dir_uses_network_fs(persist_dir: Optional[str] = None) -> bool:
+    """True when Chroma's persist dir sits on NFS/EFS or is forced via config."""
+    target = persist_dir or settings.CHROMA_PERSIST_DIR
+    override = str(getattr(settings, "CHROMA_SQLITE_NETWORK_FS", "auto") or "auto")
+    normalized = override.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off"}:
+        return False
+    cached = _network_fs_cache.get(target)
+    if cached is not None:
+        return cached
+    fstype = _filesystem_type_for_path(target)
+    is_network = fstype in _NETWORK_FS_TYPES or fstype.startswith("nfs")
+    # ECS mounts the shared Chroma volume at /app/data from EFS. If mountinfo
+    # is unavailable, still treat that production path as a network filesystem.
+    if (
+        not is_network
+        and not fstype
+        and bool(getattr(settings, "is_production", False))
+        and str(target).startswith("/app/data")
+    ):
+        is_network = True
+        fstype = "efs-assumed"
+    _network_fs_cache[target] = is_network
+    if is_network:
+        logger.warning(
+            "Chroma persist dir %s is on network filesystem %s; "
+            "using SQLite DELETE journal (WAL is unsafe on NFS/EFS)",
+            target,
+            fstype or "unknown",
+        )
+    return is_network
+
+
 def _harden_chroma_sqlite(persist_dir: str) -> None:
-    """Enable WAL + busy timeout on Chroma's SQLite file when present."""
+    """Apply SQLite pragmas that match the persist-dir filesystem.
+
+    Local disk keeps WAL for concurrent readers. NFS/EFS cannot safely host
+    WAL shared-memory mmaps, which surfaces as SQLite code 522 SHORT_READ.
+    """
     db_path = os.path.join(persist_dir, "chroma.sqlite3")
     if not os.path.exists(db_path):
         return
+    network_fs = persist_dir_uses_network_fs(persist_dir)
     try:
         import sqlite3
 
         with sqlite3.connect(db_path, timeout=30.0) as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            if network_fs:
+                # Checkpoint leftover WAL frames before leaving WAL mode.
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
+                conn.execute("PRAGMA mmap_size=0")
+                mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+                conn.execute("PRAGMA synchronous=FULL")
+                conn.execute("PRAGMA locking_mode=NORMAL")
+                logger.info(
+                    "Chroma SQLite on network FS journal_mode=%s path=%s",
+                    (mode[0] if mode else "unknown"),
+                    db_path,
+                )
+            else:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
             conn.commit()
     except Exception as exc:
         logger.warning("Could not harden Chroma SQLite pragmas: %s", exc)
 
 
-def _acquire_cross_process_lock(lock_file) -> str:
+def _acquire_cross_process_lock(lock_file, timeout_sec: Optional[float] = None) -> str:
     """Acquire an exclusive cross-process lock. Returns backend name or ''."""
-    # POSIX: flock is reliable across FastAPI + Celery workers.
+    wait_sec = _CHROMA_LOCK_WAIT_SEC if timeout_sec is None else max(0.0, float(timeout_sec))
+    # POSIX: flock is reliable across FastAPI + Celery workers on local disk.
+    # NFS/EFS lock daemons can stall, so honor the same wait budget as Windows.
     try:
         import fcntl
 
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        return "fcntl"
-    except (ImportError, OSError, AttributeError):
+        deadline = time.time() + wait_sec
+        while True:
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return "fcntl"
+            except BlockingIOError:
+                if time.time() >= deadline:
+                    raise TimeoutError(
+                        f"Chroma cross-process lock not acquired within "
+                        f"{wait_sec:.0f}s"
+                    )
+                time.sleep(0.05)
+    except (ImportError, AttributeError):
+        pass
+    except TimeoutError:
+        raise
+    except OSError:
         pass
 
     # Windows: fcntl is missing; msvcrt.locking is required so the API process
@@ -184,7 +345,7 @@ def _acquire_cross_process_lock(lock_file) -> str:
         if lock_file.tell() == 0:
             lock_file.write(b"0")
             lock_file.flush()
-        deadline = time.time() + _CHROMA_LOCK_WAIT_SEC
+        deadline = time.time() + wait_sec
         while True:
             lock_file.seek(0)
             try:
@@ -194,7 +355,7 @@ def _acquire_cross_process_lock(lock_file) -> str:
                 if time.time() >= deadline:
                     raise TimeoutError(
                         f"Chroma cross-process lock not acquired within "
-                        f"{_CHROMA_LOCK_WAIT_SEC:.0f}s"
+                        f"{wait_sec:.0f}s"
                     )
                 time.sleep(0.1)
     except Exception as exc:
@@ -225,7 +386,7 @@ def _release_cross_process_lock(lock_file, backend: str) -> None:
 
 
 @contextmanager
-def _chroma_exclusive() -> Iterator[None]:
+def _chroma_exclusive(timeout_sec: Optional[float] = None) -> Iterator[None]:
     """Exclusive Chroma section (process lock + cross-process file lock)."""
     global _chroma_exclusive_depth
     with _chroma_lock:
@@ -242,7 +403,10 @@ def _chroma_exclusive() -> Iterator[None]:
         os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
         # Binary mode required for msvcrt.locking on Windows.
         with open(lock_path, "a+b") as lock_file:
-            backend = _acquire_cross_process_lock(lock_file)
+            backend = _acquire_cross_process_lock(
+                lock_file,
+                timeout_sec=_CHROMA_LOCK_WAIT_SEC if timeout_sec is None else timeout_sec,
+            )
             _chroma_exclusive_depth = 1
             try:
                 yield
@@ -261,13 +425,20 @@ def reset_chroma_client(*, reason: str = "") -> None:
     """
     global _chroma_client, _client_opened_generation
     with _chroma_lock:
-        if _chroma_client is not None:
+        client = _chroma_client
+        if client is not None:
             logger.warning(
                 "Resetting Chroma PersistentClient%s",
                 f" ({reason})" if reason else "",
             )
         _chroma_client = None
         _client_opened_generation = -1
+        close = getattr(client, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:
+                logger.warning("Chroma PersistentClient close failed: %s", exc)
 
 
 def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
@@ -280,11 +451,17 @@ def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
         except Exception as exc:
             last_exc = exc
             if attempt >= _CHROMA_MAX_ATTEMPTS or not _is_chroma_transient_error(exc):
+                if _is_chroma_io_error(exc):
+                    raise TransientChromaError(str(exc)) from exc
                 raise
             # Stale in-process handle after concurrent ingest: reopen client.
-            if _is_chroma_stale_handle_error(exc):
+            if _is_chroma_stale_handle_error(exc) or _is_chroma_io_error(exc):
                 reset_chroma_client(reason=f"{operation_name} attempt {attempt}")
-                delay = _CHROMA_FINDING_ID_RETRY_BASE_SEC * (2 ** (attempt - 1))
+                delay = (
+                    _CHROMA_IO_RETRY_BASE_SEC
+                    if _is_chroma_io_error(exc)
+                    else _CHROMA_FINDING_ID_RETRY_BASE_SEC
+                ) * (2 ** (attempt - 1))
             else:
                 delay = _CHROMA_RETRY_BASE_SEC * (2 ** (attempt - 1))
             logger.warning(
@@ -297,6 +474,8 @@ def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
             )
             time.sleep(delay)
     assert last_exc is not None
+    if _is_chroma_io_error(last_exc):
+        raise TransientChromaError(str(last_exc)) from last_exc
     raise last_exc
 
 
@@ -396,30 +575,48 @@ def get_chroma_client():
         )
 
     if _chroma_client is None:
-        with _chroma_lock:
-            disk_generation = _read_chroma_generation()
-            if (
-                _chroma_client is not None
-                and _client_opened_generation >= 0
-                and disk_generation != _client_opened_generation
-            ):
-                _chroma_client = None
-                _client_opened_generation = -1
-            if _chroma_client is None:
-                import chromadb
-                from chromadb.config import Settings as ChromaSettings
+        with _chroma_exclusive():
+            with _chroma_lock:
+                disk_generation = _read_chroma_generation()
+                if (
+                    _chroma_client is not None
+                    and _client_opened_generation >= 0
+                    and disk_generation != _client_opened_generation
+                ):
+                    _chroma_client = None
+                    _client_opened_generation = -1
+                if _chroma_client is None:
+                    import chromadb
+                    from chromadb.config import Settings as ChromaSettings
 
-                os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
-                _harden_chroma_sqlite(settings.CHROMA_PERSIST_DIR)
+                    os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
+                    # Switch WAL → DELETE before the Rust client opens the file.
+                    _harden_chroma_sqlite(settings.CHROMA_PERSIST_DIR)
 
-                _chroma_client = chromadb.PersistentClient(
-                    path=settings.CHROMA_PERSIST_DIR,
-                    settings=ChromaSettings(anonymized_telemetry=False),
-                )
-                _client_opened_generation = disk_generation
-                logger.info(f"ChromaDB initialized at {settings.CHROMA_PERSIST_DIR}")
+                    _chroma_client = chromadb.PersistentClient(
+                        path=settings.CHROMA_PERSIST_DIR,
+                        settings=ChromaSettings(anonymized_telemetry=False),
+                    )
+                    # PersistentClient may recreate sidecar files; re-apply NFS pragmas.
+                    _harden_chroma_sqlite(settings.CHROMA_PERSIST_DIR)
+                    _client_opened_generation = disk_generation
+                    logger.info(f"ChromaDB initialized at {settings.CHROMA_PERSIST_DIR}")
 
     return _chroma_client
+
+
+def chroma_heartbeat(*, lock_timeout_sec: float = 2.0) -> int:
+    """Health-check helper that avoids racing ingest on chroma.sqlite3."""
+    try:
+        with _chroma_exclusive(timeout_sec=lock_timeout_sec):
+            client = get_chroma_client()
+            return int(client.heartbeat())
+    except TimeoutError:
+        # Ingest currently holds the lock, so the index is alive.
+        client = _chroma_client
+        if client is not None:
+            return int(client.heartbeat())
+        raise
 
 
 def get_collection_name(user_id: str) -> str:
