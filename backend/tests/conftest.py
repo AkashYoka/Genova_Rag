@@ -65,7 +65,11 @@ fake_vectorstore = types.ModuleType("app.rag.vectordb.vectorstore")
 fake_vectorstore.get_chroma_client = lambda: _FakeChromaClient()
 fake_vectorstore.chroma_heartbeat = lambda **kwargs: 1
 fake_vectorstore.TransientChromaError = OSError
+fake_vectorstore.CorruptChromaError = Exception
 fake_vectorstore.is_chroma_io_error = lambda exc: False
+fake_vectorstore.is_chroma_corrupt_error = lambda exc: False
+fake_vectorstore.chroma_rebuild_needed = lambda persist_dir=None: False
+fake_vectorstore.recover_corrupt_chroma_index = lambda **kwargs: False
 fake_vectorstore.store_chunks = (
     lambda chunks, document_id, filename, user_id, on_progress=None: len(chunks)
 )

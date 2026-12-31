@@ -26,6 +26,10 @@ from app.config import get_settings
 class TransientChromaError(OSError):
     """Retryable Chroma/SQLite I/O fault (lock, short read, stale handle)."""
 
+
+class CorruptChromaError(Exception):
+    """Chroma SQLite image is malformed and the persist dir was rebuilt."""
+
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
@@ -69,6 +73,9 @@ _CHROMA_STALE_HANDLE_MARKERS = (
     "error sending backfill request to compactor",
     "disk i/o error",
     "(code: 522)",
+    "database disk image is malformed",
+    "(code: 11)",
+    "failed to pull logs from the log store",
 )
 _CHROMA_MAX_ATTEMPTS = 6
 _CHROMA_RETRY_BASE_SEC = 0.05
@@ -94,6 +101,14 @@ _NETWORK_FS_TYPES = {
     "ncpfs",
 }
 _network_fs_cache: Dict[str, bool] = {}
+_CHROMA_REBUILD_STAMP = ".chroma_rebuild_needed"
+_CHROMA_KEEP_NAMES = {
+    "bm25",
+    "quarantine_corrupt",
+    ".chroma_access.lock",
+    ".chroma_generation",
+    _CHROMA_REBUILD_STAMP,
+}
 
 # ILLUSTRATIVE ids used only in comments (from a prior UI test session shape;
 # not read from the DB by this documentation).
@@ -139,14 +154,34 @@ def is_chroma_io_error(exc: BaseException) -> bool:
     return _is_chroma_io_error(exc)
 
 
+def _is_chroma_corrupt_error(exc: BaseException) -> bool:
+    """True when Chroma's SQLite/log store is unreadable and must be rebuilt."""
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "database disk image is malformed",
+            "(code: 11)",
+            "sqlite_corrupt",
+            "failed to pull logs from the log store",
+        )
+    )
+
+
+def is_chroma_corrupt_error(exc: BaseException) -> bool:
+    """Public alias used by ingest/Celery retry paths."""
+    return _is_chroma_corrupt_error(exc)
+
+
 def _is_chroma_segment_error(exc: BaseException) -> bool:
     """True for corrupt/racy local Chroma faults that justify recreate-heal.
 
     Disk I/O / SQLite 522 is a storage fault, not collection corruption.
     Recreating the collection on 522 truncates files under other open
-    handles and makes SHORT_READ more likely.
+    handles and makes SHORT_READ more likely. A malformed SQLite image
+    needs a full persist-dir rebuild, not a single-collection drop.
     """
-    if _is_chroma_io_error(exc):
+    if _is_chroma_io_error(exc) or _is_chroma_corrupt_error(exc):
         return False
     msg = str(exc).lower()
     return any(
@@ -270,7 +305,117 @@ def persist_dir_uses_network_fs(persist_dir: Optional[str] = None) -> bool:
     return is_network
 
 
-def _harden_chroma_sqlite(persist_dir: str) -> None:
+def _rebuild_stamp_path(persist_dir: Optional[str] = None) -> str:
+    return os.path.join(persist_dir or settings.CHROMA_PERSIST_DIR, _CHROMA_REBUILD_STAMP)
+
+
+def chroma_rebuild_needed(persist_dir: Optional[str] = None) -> bool:
+    return os.path.exists(_rebuild_stamp_path(persist_dir))
+
+
+def clear_chroma_rebuild_stamp(persist_dir: Optional[str] = None) -> None:
+    try:
+        os.remove(_rebuild_stamp_path(persist_dir))
+    except FileNotFoundError:
+        pass
+
+
+def _chroma_sqlite_integrity_ok(persist_dir: str) -> bool:
+    """Return False only when SQLite reports a malformed image."""
+    db_path = os.path.join(persist_dir, "chroma.sqlite3")
+    if not os.path.exists(db_path):
+        return True
+    try:
+        import sqlite3
+
+        conn = sqlite3.connect(db_path, timeout=30.0)
+        try:
+            rows = conn.execute("PRAGMA integrity_check").fetchall()
+        finally:
+            conn.close()
+        if len(rows) == 1 and str(rows[0][0]).strip().lower() == "ok":
+            return True
+        logger.error("Chroma integrity_check reported damage for %s: %s", db_path, rows)
+        return False
+    except Exception as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            logger.warning("Chroma integrity check skipped; database busy: %s", exc)
+            return True
+        if any(
+            marker in msg
+            for marker in (
+                "malformed",
+                "corrupt",
+                "not a database",
+                "code: 11",
+            )
+        ):
+            logger.error("Chroma integrity check failed for %s: %s", db_path, exc)
+            return False
+        logger.warning(
+            "Chroma integrity check inconclusive for %s: %s", db_path, exc
+        )
+        return True
+
+
+def _looks_like_chroma_segment_dir(name: str) -> bool:
+    parts = name.split("-")
+    return len(parts) == 5 and all(parts)
+
+
+def _quarantine_chroma_index_locked(persist_dir: str, *, reason: str = "") -> str:
+    """Move corrupt SQLite + HNSW segment dirs aside. Keep BM25 pickles."""
+    import shutil
+    from datetime import datetime, timezone
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    dest_root = os.path.join(persist_dir, "quarantine_corrupt", stamp)
+    os.makedirs(dest_root, exist_ok=True)
+    moved = []
+    for name in os.listdir(persist_dir):
+        if name in _CHROMA_KEEP_NAMES:
+            continue
+        src = os.path.join(persist_dir, name)
+        is_sqlite = name.startswith("chroma.sqlite3")
+        is_segment = os.path.isdir(src) and _looks_like_chroma_segment_dir(name)
+        if not (is_sqlite or is_segment):
+            continue
+        shutil.move(src, os.path.join(dest_root, name))
+        moved.append(name)
+    stamp_path = _rebuild_stamp_path(persist_dir)
+    with open(stamp_path, "w", encoding="utf-8") as handle:
+        handle.write(reason or "corrupt")
+    logger.error(
+        "Quarantined corrupt Chroma index to %s (%s); moved %s",
+        dest_root,
+        reason or "corrupt",
+        moved,
+    )
+    return dest_root
+
+
+def recover_corrupt_chroma_index(*, reason: str = "") -> bool:
+    """Close the client and quarantine Chroma files when SQLite is malformed.
+
+    Returns True when a rebuild/quarantine ran. BM25 pickles are preserved so
+    lexical search can continue while vectors are re-ingested.
+    """
+    persist_dir = settings.CHROMA_PERSIST_DIR
+    os.makedirs(persist_dir, exist_ok=True)
+    with _chroma_exclusive():
+        if _chroma_sqlite_integrity_ok(persist_dir) and not chroma_rebuild_needed(persist_dir):
+            return False
+        reset_chroma_client(reason=reason or "corrupt chroma sqlite")
+        if not _chroma_sqlite_integrity_ok(persist_dir):
+            _quarantine_chroma_index_locked(persist_dir, reason=reason)
+        elif not chroma_rebuild_needed(persist_dir):
+            return False
+        bump_chroma_generation(reason=reason or "corrupt chroma rebuild")
+        return True
+
+
+def _harden_chroma_sqlite(persist_dir: str, *, switch_journal: bool = True) -> None:
     """Apply SQLite pragmas that match the persist-dir filesystem.
 
     Local disk keeps WAL for concurrent readers. NFS/EFS cannot safely host
@@ -287,21 +432,22 @@ def _harden_chroma_sqlite(persist_dir: str) -> None:
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("PRAGMA temp_store=MEMORY")
             if network_fs:
-                # Checkpoint leftover WAL frames before leaving WAL mode.
-                try:
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                except Exception:
-                    pass
                 conn.execute("PRAGMA mmap_size=0")
-                mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
                 conn.execute("PRAGMA synchronous=FULL")
                 conn.execute("PRAGMA locking_mode=NORMAL")
-                logger.info(
-                    "Chroma SQLite on network FS journal_mode=%s path=%s",
-                    (mode[0] if mode else "unknown"),
-                    db_path,
-                )
-            else:
+                if switch_journal:
+                    # Checkpoint leftover WAL frames before leaving WAL mode.
+                    try:
+                        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    except Exception:
+                        pass
+                    mode = conn.execute("PRAGMA journal_mode=DELETE").fetchone()
+                    logger.info(
+                        "Chroma SQLite on network FS journal_mode=%s path=%s",
+                        (mode[0] if mode else "unknown"),
+                        db_path,
+                    )
+            elif switch_journal:
                 conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute("PRAGMA synchronous=NORMAL")
             conn.commit()
@@ -450,6 +596,22 @@ def _chroma_retry(operation_name: str, fn: Callable[[], Any]) -> Any:
                 return fn()
         except Exception as exc:
             last_exc = exc
+            if _is_chroma_corrupt_error(exc):
+                # A malformed sqlite image cannot be healed by retrying the
+                # same handle. Quarantine immediately so ingest cannot write
+                # one document into a freshly emptied index while other
+                # users' vectors are already gone.
+                try:
+                    recover_corrupt_chroma_index(
+                        reason=f"{operation_name}: {exc}"
+                    )
+                except Exception as recover_exc:
+                    logger.error(
+                        "Chroma corrupt-index recover failed during %s: %s",
+                        operation_name,
+                        recover_exc,
+                    )
+                raise CorruptChromaError(str(exc)) from exc
             if attempt >= _CHROMA_MAX_ATTEMPTS or not _is_chroma_transient_error(exc):
                 if _is_chroma_io_error(exc):
                     raise TransientChromaError(str(exc)) from exc
@@ -590,6 +752,10 @@ def get_chroma_client():
                     from chromadb.config import Settings as ChromaSettings
 
                     os.makedirs(settings.CHROMA_PERSIST_DIR, exist_ok=True)
+                    if not _chroma_sqlite_integrity_ok(settings.CHROMA_PERSIST_DIR):
+                        recover_corrupt_chroma_index(
+                            reason="integrity_check failed on client open"
+                        )
                     # Switch WAL → DELETE before the Rust client opens the file.
                     _harden_chroma_sqlite(settings.CHROMA_PERSIST_DIR)
 
@@ -597,8 +763,10 @@ def get_chroma_client():
                         path=settings.CHROMA_PERSIST_DIR,
                         settings=ChromaSettings(anonymized_telemetry=False),
                     )
-                    # PersistentClient may recreate sidecar files; re-apply NFS pragmas.
-                    _harden_chroma_sqlite(settings.CHROMA_PERSIST_DIR)
+                    # Do not switch journal mode while PersistentClient is open.
+                    _harden_chroma_sqlite(
+                        settings.CHROMA_PERSIST_DIR, switch_journal=False
+                    )
                     _client_opened_generation = disk_generation
                     logger.info(f"ChromaDB initialized at {settings.CHROMA_PERSIST_DIR}")
 
@@ -609,6 +777,8 @@ def chroma_heartbeat(*, lock_timeout_sec: float = 2.0) -> int:
     """Health-check helper that avoids racing ingest on chroma.sqlite3."""
     try:
         with _chroma_exclusive(timeout_sec=lock_timeout_sec):
+            if not _chroma_sqlite_integrity_ok(settings.CHROMA_PERSIST_DIR):
+                raise CorruptChromaError("database disk image is malformed")
             client = get_chroma_client()
             return int(client.heartbeat())
     except TimeoutError:
@@ -920,6 +1090,25 @@ def query_chunks(
             return []
         # Soft-fail so hybrid retrieve can continue with BM25 instead of
         # surfacing "Error finding id" as a hard chat error.
+        if (
+            _is_chroma_corrupt_error(exc)
+            or isinstance(exc, CorruptChromaError)
+        ):
+            try:
+                from app.services.chroma_rebuild import recover_and_requeue_chroma
+
+                recover_and_requeue_chroma(reason=str(exc)[:200])
+            except Exception:
+                logger.exception(
+                    "Chroma rebuild requeue failed after query corruption"
+                )
+            logger.error(
+                "Chroma query hit a malformed index for %s: %s — returning []",
+                collection_name,
+                exc,
+            )
+            reset_chroma_client(reason="query_chunks corrupt-fail")
+            return []
         if _is_chroma_transient_error(exc):
             logger.error(
                 "Chroma query exhausted retries for %s: %s — returning []",

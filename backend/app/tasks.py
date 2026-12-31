@@ -216,7 +216,22 @@ def process_document(
         )
         with get_db_session() as db:
             doc = db.query(Document).filter(Document.id == document_id).first()
-            if (
+            from app.rag.vectordb.vectorstore import (
+                CorruptChromaError,
+                is_chroma_corrupt_error,
+            )
+
+            rebuilt = isinstance(exc, CorruptChromaError) or is_chroma_corrupt_error(
+                exc
+            )
+            if rebuilt and doc and (doc.status or "") in {"pending", "queued", "processing"}:
+                # Rebuild already requeued this document; do not overwrite
+                # that with a terminal failed status.
+                logger.error(
+                    "Document %s ingest stopped after corrupt Chroma rebuild",
+                    document_id,
+                )
+            elif (
                 doc
                 and not bool(getattr(doc, "is_deleted", False))
                 and not bool(getattr(doc, "cancel_requested", False))

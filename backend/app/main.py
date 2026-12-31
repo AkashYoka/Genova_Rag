@@ -106,6 +106,17 @@ async def lifespan(app: FastAPI):
 
         get_chroma_client()
         warmed.append("chroma")
+        try:
+            from app.services.chroma_rebuild import requeue_documents_after_chroma_rebuild
+
+            rebuilt = requeue_documents_after_chroma_rebuild()
+            if rebuilt:
+                logger.error(
+                    "Chroma index was corrupt; requeued {} documents for re-ingest",
+                    rebuilt,
+                )
+        except Exception as rebuild_exc:
+            logger.warning("Chroma rebuild requeue skipped: {}", rebuild_exc)
     except Exception as e:
         logger.warning("Chroma warm-up failed: {}", e)
 

@@ -25,6 +25,20 @@ def _configure_worker_logging(**_kwargs):
         setup_logging()
     except Exception as exc:
         logger.warning("Celery worker logging setup failed: %s", exc)
+    try:
+        from app.rag.vectordb.vectorstore import get_chroma_client
+
+        get_chroma_client()
+        from app.services.chroma_rebuild import requeue_documents_after_chroma_rebuild
+
+        rebuilt = requeue_documents_after_chroma_rebuild()
+        if rebuilt:
+            logger.error(
+                "Chroma index was corrupt; requeued %s documents for re-ingest",
+                rebuilt,
+            )
+    except Exception as exc:
+        logger.warning("Celery worker Chroma open/recover failed: %s", exc)
 
 
 broker_url = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0")

@@ -875,14 +875,33 @@ def ingest_document(document_id: str, filepath: str, original_name: str, user_id
         db.rollback()
         try:
             from app.rag.vectordb.vectorstore import (
+                CorruptChromaError,
                 TransientChromaError,
+                is_chroma_corrupt_error,
                 is_chroma_io_error,
             )
 
-            if isinstance(e, TransientChromaError) or is_chroma_io_error(e):
+            if (
+                isinstance(e, (TransientChromaError, CorruptChromaError))
+                or is_chroma_io_error(e)
+                or is_chroma_corrupt_error(e)
+            ):
+                if isinstance(e, CorruptChromaError) or is_chroma_corrupt_error(e):
+                    try:
+                        from app.services.chroma_rebuild import (
+                            recover_and_requeue_chroma,
+                        )
+
+                        recover_and_requeue_chroma(reason=str(e)[:200])
+                    except Exception:
+                        logger.exception(
+                            "Chroma corrupt-index rebuild failed for %s",
+                            document_id,
+                        )
+                    raise CorruptChromaError(str(e)) from e
                 # Leave status=processing so Celery can retry the SQLite I/O fault.
                 raise TransientChromaError(str(e)) from e
-        except TransientChromaError:
+        except (TransientChromaError, CorruptChromaError):
             raise
         except Exception:
             pass
