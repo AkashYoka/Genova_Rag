@@ -773,6 +773,52 @@ class ApiClient {
   getPdfUrl(documentId: string): string {
     return `${this.baseUrl}/api/v1/documents/${documentId}/pdf`;
   }
+
+  async meddraSearch(term: string, limit = 15, currentOnly = true) {
+    const params = new URLSearchParams({
+      term,
+      limit: String(limit),
+      current_only: currentOnly ? "1" : "0",
+    });
+    return this.get<{ version: string; count: number; results: unknown[] }>(
+      `/api/v1/meddra/search?${params.toString()}`,
+    );
+  }
+
+  async meddraAnalyze(narrative: string, release?: string, limit = 8) {
+    return this.post<unknown>("/api/v1/meddra/coding/analyze", {
+      narrative,
+      release,
+      limit,
+    });
+  }
+
+  async meddraMap(text: string, useAi = true, debug = false) {
+    return this.post<unknown>("/api/v1/meddra/coding/mapping/jobs", {
+      text,
+      use_ai: useAi,
+      debug,
+    });
+  }
+
+  async meddraAssessCase(narrative: string, debug = false) {
+    return this.post<unknown>("/api/v1/meddra/cases/assess", {
+      narrative,
+      debug,
+    });
+  }
+
+  async meddraIngest(payload: { archive?: File; files?: File[]; embed?: boolean }) {
+    const form = new FormData();
+    if (payload.archive) {
+      form.append("archive", payload.archive);
+    }
+    for (const file of payload.files || []) {
+      form.append("files", file);
+    }
+    form.append("embed", payload.embed === false ? "false" : "true");
+    return this.postForm<unknown>("/api/v1/meddra/admin/ingest", form);
+  }
 }
 
 export const api = new ApiClient(API_BASE);

@@ -303,6 +303,7 @@ Auth-gated routes live under `/api/v1`. Interactive docs: `/docs`.
 | Hierarchy | `/documents/{id}/hierarchy`, section chunks/tables/related |
 | Drive | OAuth connect, folder link, sync |
 | Admin / usage / health | `/admin/*`, `/usage/*`, `/health/status` |
+| MedDRA | `/meddra/*` (also `/api/v1/meddra/*`) — coding, mapping, case assessment, Drupal browse |
 
 ---
 

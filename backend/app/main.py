@@ -154,6 +154,14 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("Database warm-up failed: {}", e)
 
+    try:
+        from app.meddra.startup import startup_meddra
+
+        startup_meddra()
+        warmed.append("meddra")
+    except Exception as e:
+        logger.warning("MedDRA startup failed: {}", e)
+
     if warmed:
         logger.info("Warm-up complete ({})", ", ".join(warmed))
     logger.info("Application ready")
@@ -401,6 +409,7 @@ from app.routes.ai_traces import router as ai_traces_router
 from app.routes.workspaces import router as workspaces_router
 from app.routes.usage import router as usage_router
 from app.routes.prompts import router as prompts_router
+from app.routes.meddra import router as meddra_router
 
 app.include_router(auth_router, prefix="/api/v1")
 app.include_router(documents_router, prefix="/api/v1")
@@ -425,6 +434,10 @@ app.add_api_route(
     include_in_schema=False,
 )
 app.include_router(usage_router, prefix="/api/v1")
+app.include_router(meddra_router, prefix="/api/v1")
+# Aliases so Drupal and clients can call /meddra or /api/meddra.
+app.include_router(meddra_router, prefix="", include_in_schema=False)
+app.include_router(meddra_router, prefix="/api", include_in_schema=False)
 
 setup_prometheus_metrics(app)
 
